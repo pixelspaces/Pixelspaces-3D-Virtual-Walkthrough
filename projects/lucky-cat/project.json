@@ -1,0 +1,14 @@
+{
+  "scene": "Lucky Cat_22 Bishopsgate.sog",
+  "up": "supersplat",
+  "collision": "scene.voxel.json",
+  "bounds": {
+    "min": [-0.6, 0.05, -42],
+    "max": [16.8, 6, -18]
+  },
+  "walkStart": {
+    "position": [9.25, 1.635, -31.25],
+    "target": [11.37, 1.55, -29.13],
+    "fov": 55
+  }
+}

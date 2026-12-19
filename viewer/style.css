@@ -1,0 +1,60 @@
+*{box-sizing:border-box}
+:root{font:15px/1.45 system-ui,sans-serif;color:#f5f5f5;color-scheme:dark;--background:#1c1c1c;--panel:#262626ec;--muted:#c2c2c2;--accent:#4d4d4d;--line:#a0a0a04d;--hover:#414141}
+[hidden]{display:none!important}
+body{margin:0;background:var(--background)}
+#experience,#scene{width:100%;height:100dvh}
+#experience{position:relative;overflow:hidden}
+#scene{display:block;touch-action:none;cursor:grab;outline:none}
+#scene:active{cursor:grabbing}
+#surface-marker{position:absolute;top:0;left:0;width:25px;height:25px;margin:-12.5px 0 0 -12.5px;border:1.5px solid #89bdff;border-radius:50%;background:#327dff38;box-shadow:0 0 13px #358fff9c,inset 0 0 8px #52a7ff69;pointer-events:none}
+#surface-marker::after{content:"";position:absolute;inset:50% auto auto 50%;width:5px;height:5px;border-radius:50%;background:#c9e6ff;transform:translate(-50%,-50%)}
+#experience:has(#surface-marker:not([hidden])) #scene{cursor:pointer}
+#intro{position:absolute;inset:0;z-index:3;display:grid;place-items:center;background:var(--background)}
+#intro-gif{width:clamp(220px,36vw,460px);height:auto}
+#intro-video{height:100%;width:100%;object-fit:contain}
+.is-intro #status{z-index:4;top:auto;bottom:9%;transform:translateX(-50%);background:none;border:0;animation:loading-in 450ms 1700ms both}
+@keyframes loading-in{from{opacity:0}to{opacity:1}}
+@media(prefers-reduced-motion:reduce){.is-intro #status{animation:none}}
+header,nav,footer,#status,#movement{position:absolute}
+header{inset:0 0 auto;display:flex;justify-content:space-between;align-items:flex-start;padding:28px 32px;background:linear-gradient(#161616db,transparent);pointer-events:none}
+header button{pointer-events:auto}
+.identity{display:flex;align-items:center;gap:20px}
+.identity img{width:122px;height:auto;object-fit:contain}
+.identity>div{border-left:1px solid var(--line);padding-left:20px}
+h1,h2,p{margin:0}
+h1{font-size:17px;letter-spacing:-.02em}
+#subtitle,#hint,small,.form-status{font-size:12px;color:var(--muted)}
+nav{left:32px;top:108px;display:flex;flex-direction:column;gap:4px;min-width:123px}
+nav, .tools,.cutaway,#status,#movement{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:5px}
+button,select,input{font:inherit}
+button,select{border:1px solid transparent;border-radius:5px;background:transparent;color:inherit;padding:8px 12px}
+button{cursor:pointer}
+button:hover:not(:disabled),button:focus-visible{background:var(--hover)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #e0e0e0;outline-offset:2px}
+button:disabled{opacity:.42;cursor:default}
+button[aria-pressed=true],button.primary{background:var(--accent);border-color:#747474;color:#fff;font-weight:650}
+button[aria-pressed=true]:hover,button.primary:hover{background:#5a5a5a}
+nav button{text-align:left}
+#add{border-color:var(--line);background:var(--panel);white-space:nowrap}
+footer{bottom:20px;left:50%;transform:translateX(-50%);display:grid;justify-items:center;gap:8px;width:max-content;max-width:calc(100% - 20px)}
+.tools{display:flex;flex-wrap:wrap;justify-content:center}
+.cutaway{display:flex;align-items:center;gap:12px;padding:8px 12px;font-size:13px}
+.cutaway input{width:clamp(95px,18vw,235px);accent-color:#b0b0b0}
+output{min-width:68px;text-align:right}
+#hint{text-align:center;background:#181818e8;border-radius:6px;padding:3px 11px}
+#status{left:50%;top:50%;transform:translate(-50%,-50%);padding:15px 21px;text-align:center;max-width:min(420px,85vw)}
+#movement{left:22px;bottom:135px;text-align:center}
+#movement button{touch-action:none}
+dialog{background:#262626;color:inherit;border:1px solid var(--line);border-radius:12px;width:min(430px,calc(100% - 24px));padding:22px}
+dialog::backdrop{background:#080808bd;backdrop-filter:blur(3px)}
+dialog form,dialog label{display:grid;gap:7px}
+dialog form{gap:14px}
+.dialog-heading{display:flex;justify-content:space-between;align-items:center}
+dialog h2{font-size:22px}
+dialog input,dialog select,.tools select{width:100%;min-width:0;padding:8px;background:#353535;border:1px solid var(--line);border-radius:5px;color:inherit}
+.tools select{width:auto;max-width:160px}
+dialog small{display:inline}
+@media(max-width:620px){
+header{padding:16px}.identity{gap:10px}.identity img{width:82px}.identity>div{padding-left:10px}h1{font-size:14px}
+nav{left:12px;top:78px;min-width:0}.tools button,.tools select{padding:6px 8px;font-size:13px}
+}

@@ -1,0 +1,824 @@
+import * as pc from './vendor/playcanvas.js';
+
+const el = id => document.getElementById(id);
+const canvas = el('scene');
+const modeButtons = [...document.querySelectorAll('[data-mode]')];
+const requestedProject = new URLSearchParams(location.search).get('project');
+const motionPreference = matchMedia('(prefers-reduced-motion: reduce)');
+const vector = xyz => new pc.Vec3(...xyz);
+const keys = new Set();
+const movementButtons = new Map();
+const status = message => {
+  el('status').textContent = message || '';
+  el('status').hidden = !message;
+};
+
+let app, camera, scene, project, home, bounds, collision, savedPoses, mode, pose, tour;
+let yaw = 0, pitch = 0, drag, moveFrame, planZoom = 1;
+let picker, pendingPick, pickBusy = false, nextPickAt = 0;
+let viewRevision = 0, preparedRevision = -1, pickEpoch = 0;
+// PlayCanvas shares this array with the draw material. Keep the same reference.
+const splatReveal = new Float32Array([1e20, 0, 0, 1]);
+const cutEdge = new Float32Array(4);
+const introWave = new Float32Array(3);
+const walkEye = 1.55;
+const pointerSpeed = 0.22;
+const DEG = Math.PI / 180;
+
+async function getJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error('Could not open ' + url);
+  return response.json();
+}
+
+function projectHeadings(project) {
+  // Older local exports use a generic filename and store the title separately.
+  if (/^scene\.(ply|sog)$/i.test(project.scene) && project.title) {
+    return [project.title, project.subtitle || ''];
+  }
+  const stem = project.scene.replace(/\.(ply|sog)$/i, '');
+  const separator = stem.indexOf('_');
+  if (separator === -1) return [stem.trim(), ''];
+  return [stem.slice(0, separator).trim() || stem.trim(), stem.slice(separator + 1).trim()];
+}
+
+function assetUrl(base, filename) {
+  if (typeof filename !== 'string' || !filename || /[/\\]/.test(filename) || filename === '.' || filename === '..') {
+    throw new Error('Project files must be named inside their project folder.');
+  }
+  return base + encodeURIComponent(filename);
+}
+
+function graphics() {
+  app = new pc.Application(canvas, {
+    graphicsDeviceOptions: { antialias: false, alpha: false, preserveDrawingBuffer: true }
+  });
+  app.graphicsDevice.maxPixelRatio = Math.min(devicePixelRatio || 1, 1.6);
+  app.scene.gsplat.enableIds = true;
+  picker = new pc.Picker(app, 1, 1, true);
+  app.setCanvasFillMode(pc.FILLMODE_NONE);
+  app.setCanvasResolution(pc.RESOLUTION_AUTO);
+  const resize = () => {
+    app.resizeCanvas(canvas.clientWidth, canvas.clientHeight);
+    viewRevision++;
+    clearSurfaceMarker();
+    if (pose && mode === 'plan') applyView();
+  };
+  new ResizeObserver(resize).observe(canvas);
+  camera = new pc.Entity('Camera');
+  camera.addComponent('camera', { fov: 55, clearColor: new pc.Color(28 / 255, 28 / 255, 28 / 255) });
+  app.root.addChild(camera);
+  const material = app.scene.gsplat.material;
+  const chunks = material.getShaderChunks(pc.SHADERLANGUAGE_GLSL);
+  chunks.set('gsplatModifyVS', `
+    // Cut height, reveal height, edge width and intro progress.
+    uniform vec4 splatReveal;
+    // Highlight width, world-space frequency and two drifting phases.
+    uniform vec4 cutEdge;
+    // Ground-plane centre and inverse distance to the footprint's corner.
+    uniform vec3 introWave;
+    void modifySplatCenter(inout vec3 center) {}
+    void modifySplatRotationScale(vec3 originalCenter, vec3 modifiedCenter,
+                                  inout vec4 rotation, inout vec3 scale) {
+      if (splatReveal.z > 0.0) {
+        float radius = splatReveal.z * 0.016;
+        float solid = smoothstep(0.30, 0.96, splatReveal.w);
+        scale = mix(min(scale, vec3(radius)), scale, solid);
+      }
+    }
+    void modifySplatColor(vec3 worldCenter, inout vec4 color) {
+      float belowCut = splatReveal.x - worldCenter.y;
+      if (belowCut < 0.0) {
+        color.a = 0.0;
+        return;
+      }
+      if (splatReveal.z > 0.0) {
+        vec3 seed = fract(worldCenter * 11.71) * 41.19;
+        float variation = fract(sin(dot(seed, vec3(12.9898, 78.233, 45.164))) * 43758.5453);
+        float layer = (splatReveal.y - worldCenter.y) / splatReveal.z - variation;
+        color.a *= smoothstep(0.0, 0.18, splatReveal.w) * smoothstep(-0.1, 0.45, layer);
+        float distanceFromMiddle = length((worldCenter.xz - introWave.xy) * introWave.z);
+        float radius = mix(-0.06, 1.14, smoothstep(0.14, 0.88, splatReveal.w));
+        float offset = distanceFromMiddle - radius + (variation - 0.5) * 0.05;
+        float band = smoothstep(-0.24, -0.045, offset) * (1.0 - smoothstep(0.01, 0.10, offset));
+        float strength = 0.76 * smoothstep(0.16, 0.30, splatReveal.w)
+                              * (1.0 - smoothstep(0.77, 0.97, splatReveal.w));
+        color.rgb = mix(color.rgb, vec3(0.24, 0.52, 1.0) + color.rgb * 0.26, band * strength);
+      }
+      if (belowCut < cutEdge.x) {
+        vec2 p = worldCenter.xz * cutEdge.y;
+        float wave = 0.5 + 0.28 * sin(dot(p, vec2(0.83, 0.55)) - cutEdge.z)
+                         + 0.22 * sin(dot(p, vec2(-0.71, 1.38)) + cutEdge.w);
+        float rim = 1.0 - smoothstep(0.0, cutEdge.x, belowCut);
+        float amount = rim * mix(0.14, 0.65, smoothstep(0.05, 0.95, wave));
+        amount *= smoothstep(0.65, 0.98, splatReveal.w);
+        color.rgb = mix(color.rgb, vec3(0.3, 0.54, 1.0) + color.rgb * 0.28, amount);
+      }
+    }
+  `);
+  material.setParameter('splatReveal', splatReveal);
+  material.setParameter('cutEdge', cutEdge);
+  material.setParameter('introWave', introWave);
+  material.update();
+  setCut(Infinity);
+  app.on('update', tick);
+  resize();
+  app.start();
+}
+
+function setCut(worldHeight) {
+  const finite = Number.isFinite(worldHeight);
+  splatReveal[0] = finite ? worldHeight : 1e20;
+  viewRevision++;
+  clearSurfaceMarker();
+  cutEdge[0] = finite ? home.height * 0.055 : 0;
+  el('height-value').textContent = finite ? (worldHeight - bounds.min.y).toFixed(2) + ' m' : 'Full height';
+}
+
+function loadSplat(url) {
+  return new Promise((resolve, reject) => {
+    const asset = new pc.Asset('Project splat', 'gsplat', { url });
+    asset.ready(resolve);
+    asset.once('error', error => reject(new Error('Could not load the splat. ' + error)));
+    app.assets.add(asset);
+    app.assets.load(asset);
+  });
+}
+
+function getBounds(asset) {
+  if (project.bounds) return { min: vector(project.bounds.min), max: vector(project.bounds.max) };
+  const data = asset.resource.gsplatData;
+  const columns = ['x', 'y', 'z'].map(name => data?.getProp?.(name));
+  if (columns.every(Boolean)) {
+    const local = new pc.Vec3();
+    const samples = [[], [], []];
+    const step = Math.max(1, Math.ceil(columns[0].length / 15000));
+    for (let i = 0; i < columns[0].length; i += step) {
+      if (!columns.every(column => Number.isFinite(column[i]))) continue;
+      local.set(...columns.map(column => column[i]));
+      scene.getWorldTransform().transformPoint(local, local);
+      samples[0].push(local.x);
+      samples[1].push(local.y);
+      samples[2].push(local.z);
+    }
+    if (samples[0].length) {
+      for (const axis of samples) axis.sort((a, b) => a - b);
+      return {
+        min: vector(samples.map(axis => axis[Math.floor((axis.length - 1) * .02)])),
+        max: vector(samples.map(axis => axis[Math.floor((axis.length - 1) * .98)]))
+      };
+    }
+  }
+  const world = new pc.BoundingBox();
+  world.setFromTransformedAabb(asset.resource.aabb, scene.getWorldTransform());
+  return { min: world.getMin().clone(), max: world.getMax().clone() };
+}
+
+function setPose(view) {
+  pose = { position: vector(view.position), target: vector(view.target), fov: view.fov || 55 };
+  const direction = pose.target.clone().sub(pose.position).normalize();
+  yaw = Math.atan2(direction.x, direction.z) / DEG;
+  pitch = Math.asin(direction.y) / DEG;
+  applyView();
+}
+
+function applyView() {
+  viewRevision++;
+  el('surface-marker').hidden = true;
+  const aspect = canvas.clientWidth / Math.max(canvas.clientHeight, 1);
+  camera.camera.projection = mode === 'plan' ? pc.PROJECTION_ORTHOGRAPHIC : pc.PROJECTION_PERSPECTIVE;
+  camera.camera.orthoHeight = Math.max(home.span.z, home.span.x / Math.max(.3, aspect)) * .70 * planZoom;
+  camera.camera.fov = pose.fov;
+  camera.setPosition(pose.position);
+  camera.lookAt(pose.target);
+}
+
+function copyPose() {
+  const xyz = v => [v.x, v.y, v.z];
+  return { position: xyz(pose.position), target: xyz(pose.target), fov: pose.fov };
+}
+
+function updateNavigationHint() {
+  const action = collision ? 'walk there' : 'focus';
+  el('hint').textContent = {
+    overview: 'Drag to orbit · click a surface to ' + action,
+    plan: 'Drag to pan · click a surface to ' + action,
+    walk: 'Drag to look · use WASD, arrow keys or the on-screen controls'
+  }[mode];
+}
+
+function setMode(next, view) {
+  if (next === 'walk' && !collision) return;
+  stopTour();
+  clearSurfaceMarker();
+  mode = next;
+  modeButtons.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
+  el('cutaway').hidden = next === 'walk';
+  el('movement').hidden = next !== 'walk';
+  updateNavigationHint();
+  if (mode === 'walk') {
+    setCut(Infinity);
+    setPose(view || collision.start);
+  } else if (mode === 'plan') {
+    planZoom = 1;
+    const c = home.center;
+    setPose({ position: [c.x, c.y + home.size * 2, c.z + .001], target: [c.x, c.y, c.z] });
+    const height = Math.min(home.height * .75, 1.35);
+    el('height').value = height;
+    setCut(bounds.min.y + height);
+  } else {
+    el('height').value = el('height').max;
+    setCut(Infinity);
+    setPose(view || savedPoses?.initial || home.overview);
+  }
+}
+
+function lookFromWalk() {
+  const horizontal = Math.cos(pitch * DEG);
+  pose.target.copy(pose.position).add(vector([
+    Math.sin(yaw * DEG) * horizontal, Math.sin(pitch * DEG), Math.cos(yaw * DEG) * horizontal
+  ]));
+  applyView();
+}
+
+async function loadCollision(base, filename) {
+  const voxelUrl = assetUrl(base, filename);
+  const metadata = await getJson(voxelUrl);
+  if (String(metadata.version) !== '1.1') throw new Error('Choose a SuperSplat v1.1 voxel pair.');
+  const response = await fetch(voxelUrl.replace(/\.json$/, '.bin'));
+  if (!response.ok) throw new Error('Collision data could not load.');
+  const bytes = await response.arrayBuffer();
+  if (!Number.isInteger(metadata.nodeCount) || metadata.nodeCount < 1 ||
+      !Number.isInteger(metadata.leafDataCount) || metadata.leafDataCount < 0 ||
+      !Number.isInteger(metadata.treeDepth) || metadata.treeDepth < 0 || metadata.treeDepth > 20 ||
+      !Number.isFinite(metadata.voxelResolution) || metadata.voxelResolution <= 0 ||
+      bytes.byteLength !== (metadata.nodeCount + metadata.leafDataCount) * 4) {
+    throw new Error('The collision files are empty or do not match.');
+  }
+  return new pc.VoxelOccupancy(metadata, bytes);
+}
+
+function walkPosition(occupancy, x, z, fromY, drop) {
+  const surface = new pc.Vec3();
+  const ray = new pc.Ray(new pc.Vec3(x, fromY, z), new pc.Vec3(0, -1, 0));
+  if (!occupancy.raycast(ray, drop, surface)) return null;
+  const eye = surface.y + walkEye + .035;
+  const size = occupancy.voxelSize;
+  for (let y = surface.y + Math.max(.10, size * 1.2); y <= eye + .12; y += Math.max(size * .9, .035)) {
+    for (const [dx, dz] of [[0, 0], [.20, 0], [-.20, 0], [0, .20], [0, -.20]]) {
+      if (occupancy.isSolid(new pc.Vec3(x + dx, y, z + dz))) return null;
+    }
+  }
+  return new pc.Vec3(x, eye, z);
+}
+
+function locateWalkStart(occupancy) {
+  const view = project.walkStart || savedPoses?.initial;
+  const [x, y, z] = view?.position || [home.center.x, bounds.min.y + walkEye, home.center.z];
+  const candidates = [[0, 0], [.5, 0], [-.5, 0], [0, .5], [0, -.5], [1.2, 0], [0, 1.2], [-1.2, 0], [0, -1.2]];
+  for (const [dx, dz] of candidates) {
+    const position = walkPosition(occupancy, x + dx, z + dz, y + .25, 2.8);
+    if (!position) continue;
+    const direction = view ? vector(view.target).sub(vector(view.position)).normalize() : new pc.Vec3(0, 0, -1);
+    const target = position.clone().add(direction);
+    return { position: [position.x, position.y, position.z], target: [target.x, target.y, target.z], fov: view?.fov };
+  }
+  return null;
+}
+
+function clearSurfaceMarker() {
+  pickEpoch++;
+  pendingPick = null;
+  el('surface-marker').hidden = true;
+}
+
+async function updateSurfaceMarker() {
+  const request = pendingPick;
+  pendingPick = null;
+  pickBusy = true;
+  nextPickAt = performance.now() + 45;
+  const revision = viewRevision;
+  const epoch = pickEpoch;
+  try {
+    const rect = canvas.getBoundingClientRect();
+    const u = (request.x - rect.left) / rect.width;
+    const v = (request.y - rect.top) / rect.height;
+    if (u < 0 || u >= 1 || v < 0 || v >= 1 || !rect.width || !rect.height) return;
+    if (preparedRevision !== revision) {
+      const factor = Math.min(1, 1100 / Math.max(rect.width, rect.height));
+      picker.resize(Math.max(1, Math.round(rect.width * factor)), Math.max(1, Math.round(rect.height * factor)));
+      picker.prepare(camera.camera, app.scene, [app.scene.layers.getLayerByName('World')]);
+      preparedRevision = revision;
+    }
+    const hit = await picker.getWorldPointAsync(u * picker.width, v * picker.height);
+    if (revision !== viewRevision || epoch !== pickEpoch) return;
+    const marker = el('surface-marker');
+    const valid = hit && [hit.x, hit.y, hit.z].every(Number.isFinite) && hit.y <= splatReveal[0] + .025;
+    marker.hidden = !valid;
+    if (!valid) return;
+    if (request.click) {
+      moveToSurface(hit);
+      marker.hidden = true;
+      return;
+    }
+    const screen = camera.camera.worldToScreen(hit);
+    marker.style.transform = `translate(${screen.x}px, ${screen.y}px)`;
+  } catch (error) {
+    if (epoch === pickEpoch) el('surface-marker').hidden = true;
+    console.warn('Could not pick a splat surface.', error);
+  } finally {
+    pickBusy = false;
+  }
+}
+
+function moveToSurface(hit) {
+  let walkView;
+  if (collision) {
+    const floor = collision.start.position[1] - walkEye - .035;
+    const towardCamera = Math.atan2(pose.position.z - hit.z, pose.position.x - hit.x);
+    // Try the point itself, then clear floor beside the selected furniture or wall.
+    for (const radius of [0, .32, .64, .96, 1.28, 1.65]) {
+      const samples = radius === 0 ? 1 : 12;
+      for (let i = 0; i < samples; i++) {
+        const angle = towardCamera + i * 2 * Math.PI / samples;
+        const x = hit.x + Math.cos(angle) * radius;
+        const z = hit.z + Math.sin(angle) * radius;
+        const position = walkPosition(collision.occupancy, x, z, floor + .38, .78);
+        if (!position) continue;
+        const direction = new pc.Vec3(hit.x - x, 0, hit.z - z);
+        if (direction.lengthSq() < .012) direction.set(hit.x - pose.position.x, 0, hit.z - pose.position.z);
+        if (direction.lengthSq() < .012) direction.set(0, 0, -1);
+        direction.normalize();
+        walkView = {
+          position: [x, position.y, z],
+          target: [x + direction.x * 2.5, position.y - .23, z + direction.z * 2.5],
+          fov: 55
+        };
+        break;
+      }
+      if (walkView) break;
+    }
+    if (!walkView) {
+      el('hint').textContent = 'No clear spot nearby. Try an open floor area.';
+      return;
+    }
+  }
+
+  const cut = splatReveal[0];
+  if (mode === 'plan') {
+    const current = copyPose();
+    const distance = pose.position.distance(pose.target);
+    current.fov = 2 * Math.atan(camera.camera.orthoHeight / distance) / DEG;
+    setMode('overview', current);
+    if (cut < 1e19) {
+      el('height').value = Math.max(0, cut - bounds.min.y);
+      setCut(cut);
+    }
+  }
+  if (walkView) {
+    flyTo(walkView, () => setMode('walk', walkView));
+  } else {
+    const offset = pose.position.clone().sub(hit);
+    const distance = Math.min(offset.length(), Math.max(.7, offset.length() * .48));
+    const point = hit.clone().add(offset.normalize().mulScalar(distance));
+    flyTo({ position: [point.x, point.y, point.z], target: [hit.x, hit.y, hit.z], fov: pose.fov });
+  }
+}
+
+function stopTour() {
+  if (moveFrame) cancelAnimationFrame(moveFrame);
+  moveFrame = null;
+  tour = null;
+  el('tour').textContent = 'Play tour';
+}
+
+function flyTo(view, done) {
+  const from = copyPose();
+  const start = performance.now();
+  const duration = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 1600;
+  const step = now => {
+    const t = duration === 0 ? 1 : Math.min(1, (now - start) / duration);
+    const w = t * t * (3 - 2 * t);
+    const lerp = (a, b) => a.map((n, i) => n + (b[i] - n) * w);
+    setPose({ position: lerp(from.position, view.position), target: lerp(from.target, view.target),
+      fov: from.fov + ((view.fov || 55) - from.fov) * w });
+    if (t < 1) moveFrame = requestAnimationFrame(step);
+    else {
+      moveFrame = null;
+      done?.();
+    }
+  };
+  moveFrame = requestAnimationFrame(step);
+}
+
+function goStop(index) {
+  if (mode !== 'overview') setMode('overview');
+  el('height').value = el('height').max;
+  setCut(Infinity);
+  el('stops').value = String(index);
+  flyTo(savedPoses.stops[index].view);
+}
+
+function playTour() {
+  if (tour) { stopTour(); return; }
+  if (mode !== 'overview') setMode('overview');
+  stopTour();
+  el('height').value = el('height').max;
+  setCut(Infinity);
+  const job = {};
+  tour = job;
+  el('tour').textContent = 'Stop tour';
+  const go = index => {
+    if (tour !== job) return;
+    if (index >= savedPoses.stops.length) { stopTour(); return; }
+    el('stops').value = String(index);
+    flyTo(savedPoses.stops[index].view, () => setTimeout(() => go(index + 1), 1100));
+  };
+  go(0);
+}
+
+function tick(dt) {
+  if (pendingPick && !pickBusy && !drag && !moveFrame &&
+      (pendingPick.click || performance.now() >= nextPickAt)) void updateSurfaceMarker();
+  if (cutEdge[0] > 0 && !motionPreference.matches) {
+    cutEdge[2] = (cutEdge[2] + dt * 1.35) % (2 * Math.PI);
+    cutEdge[3] = (cutEdge[3] + dt * 0.83) % (2 * Math.PI);
+  }
+  if (mode !== 'walk' || !collision || !pose) return;
+  const pressed = (...codes) => codes.some(code => keys.has(code) || [...movementButtons.values()].includes(code));
+  const forward = Number(pressed('KeyW', 'ArrowUp')) - Number(pressed('KeyS', 'ArrowDown'));
+  const side = Number(pressed('KeyD', 'ArrowRight')) - Number(pressed('KeyA', 'ArrowLeft'));
+  if (!(forward || side)) return;
+  const rate = Math.min(dt, .035) * 2.15 / Math.hypot(forward, side);
+  const sin = Math.sin(yaw * DEG), cos = Math.cos(yaw * DEG);
+  const dx = rate * (forward * sin - side * cos);
+  const dz = rate * (forward * cos + side * sin);
+  for (const step of [[dx, 0], [0, dz]]) {
+    const p = pose.position;
+    const dest = walkPosition(collision.occupancy, p.x + step[0], p.z + step[1], p.y - walkEye + .27, .67);
+    if (dest) p.copy(dest);
+  }
+  lookFromWalk();
+}
+
+function setupInputs() {
+  document.addEventListener('keydown', event => {
+    if (mode !== 'walk' || el('project-dialog').open || event.target.matches('input,select,textarea')) return;
+    if (!/^(Arrow(Up|Right|Left|Down)|Key[WASD])$/.test(event.code)) return;
+    keys.add(event.code);
+    event.preventDefault();
+  });
+  document.addEventListener('keyup', event => keys.delete(event.code));
+  window.addEventListener('blur', () => {
+    keys.clear(); movementButtons.clear(); drag = null; touches.clear(); clearSurfaceMarker();
+  });
+  for (const button of document.querySelectorAll('[data-move]')) {
+    button.onpointerdown = event => {
+      button.setPointerCapture(event.pointerId);
+      movementButtons.set(event.pointerId, button.dataset.move);
+    };
+    button.onlostpointercapture = event => movementButtons.delete(event.pointerId);
+  }
+  const touches = new Map();
+  canvas.onpointerleave = clearSurfaceMarker;
+  canvas.oncontextmenu = event => event.preventDefault();
+  canvas.onpointerdown = event => {
+    if (!pose || !el('intro').hidden) return;
+    stopTour();
+    clearSurfaceMarker();
+    canvas.setPointerCapture(event.pointerId);
+    touches.set(event.pointerId, [event.clientX, event.clientY]);
+    drag = { id: event.pointerId, pan: mode === 'plan' || event.button === 2 || event.shiftKey,
+      click: event.button === 0 && !event.shiftKey && touches.size === 1,
+      origin: [event.clientX, event.clientY], moved: touches.size > 1 };
+  };
+  canvas.onpointerup = event => {
+    if (mode !== 'walk' && drag?.id === event.pointerId && drag.click && !drag.moved &&
+        Math.hypot(event.clientX - drag.origin[0], event.clientY - drag.origin[1]) <= 5) {
+      pendingPick = { x: event.clientX, y: event.clientY, click: true };
+    }
+  };
+  canvas.onlostpointercapture = event => {
+    touches.delete(event.pointerId);
+    if (touches.size === 1) drag = { id: [...touches.keys()][0], pan: mode === 'plan', moved: true };
+    else drag = null;
+  };
+  canvas.onpointermove = event => {
+    if (!pose || !el('intro').hidden) return;
+    if (!touches.has(event.pointerId)) {
+      if (!drag && !moveFrame && mode !== 'walk' && event.pointerType !== 'touch' && !pendingPick?.click) {
+        pendingPick = { x: event.clientX, y: event.clientY, click: false };
+      }
+      return;
+    }
+    const last = touches.get(event.pointerId);
+    const x = event.clientX, y = event.clientY;
+    if (touches.size === 2 && mode !== 'walk') {
+      const other = [...touches.entries()].find(([id]) => id !== event.pointerId)[1];
+      const oldDistance = Math.hypot(last[0] - other[0], last[1] - other[1]);
+      const distance = Math.hypot(x - other[0], y - other[1]);
+      if (oldDistance > 0 && distance > 0) zoom(oldDistance / distance);
+    } else if (drag?.id === event.pointerId) {
+      if (!drag.moved && Math.hypot(x - drag.origin[0], y - drag.origin[1]) <= 5) return;
+      drag.moved = true;
+      const dx = x - last[0], dy = y - last[1];
+      if (mode === 'walk') {
+        yaw -= dx * pointerSpeed;
+        pitch = Math.max(-84, Math.min(84, pitch - dy * pointerSpeed));
+        lookFromWalk();
+      } else if (drag.pan) {
+        const scale = 2 * (mode === 'plan' ? camera.camera.orthoHeight :
+          pose.position.distance(pose.target) * Math.tan(pose.fov * DEG / 2)) / canvas.clientHeight;
+        const offset = camera.right.clone().mulScalar(-dx * scale).add(camera.up.clone().mulScalar(dy * scale));
+        pose.position.add(offset);
+        pose.target.add(offset);
+        applyView();
+      } else {
+        const offset = pose.position.clone().sub(pose.target);
+        const radius = offset.length();
+        if (radius > .00001) {
+          const angle = Math.atan2(offset.x, offset.z) - dx * pointerSpeed * DEG;
+          const elevation = Math.max(-1.54, Math.min(1.54, Math.asin(offset.y / radius) + dy * pointerSpeed * DEG));
+          offset.set(Math.sin(angle) * Math.cos(elevation), Math.sin(elevation), Math.cos(angle) * Math.cos(elevation));
+          pose.position.copy(pose.target).add(offset.mulScalar(radius));
+          applyView();
+        }
+      }
+    }
+    touches.set(event.pointerId, [x, y]);
+  };
+  canvas.addEventListener('wheel', event => {
+    if (!pose || mode === 'walk') return;
+    event.preventDefault();
+    clearSurfaceMarker();
+    stopTour();
+    zoom(Math.exp(event.deltaY * .001));
+  }, { passive: false });
+}
+
+function zoom(factor) {
+  if (mode === 'plan') {
+    planZoom = Math.max(.12, Math.min(3, planZoom * factor));
+    applyView();
+    return;
+  }
+  const offset = pose.position.clone().sub(pose.target);
+  const distance = Math.max(.15, Math.min(home.size * 8, offset.length() * factor));
+  pose.position.copy(pose.target).add(offset.normalize().mulScalar(distance));
+  applyView();
+}
+
+function updateSettings(settings) {
+  const valid = view => [view?.position, view?.target].every(
+    tuple => Array.isArray(tuple) && tuple.length === 3 && tuple.every(Number.isFinite));
+  const opening = settings.cameras?.[0]?.initial;
+  const annotations = Array.isArray(settings.annotations) ? settings.annotations : [];
+  savedPoses = {
+    initial: valid(opening) ? opening : null,
+    stops: annotations.filter(item => valid(item.camera?.initial))
+      .map(item => ({ name: item.title || 'View', view: item.camera.initial }))
+  };
+  if (!savedPoses.stops.length && Array.isArray(settings.animTracks?.[0]?.keyframes?.times)) {
+    const { times, values } = settings.animTracks[0].keyframes;
+    if (Array.isArray(values?.position) && Array.isArray(values?.target)) {
+      savedPoses.stops = times.slice(0, 50).map((_, i) => ({ name: 'View ' + (i + 1), view: {
+        position: values.position.slice(i * 3, i * 3 + 3),
+        target: values.target.slice(i * 3, i * 3 + 3), fov: values.fov?.[i]
+      } })).filter(item => valid(item.view));
+    }
+  }
+  el('stops').append(new Option('Tour stops', ''));
+  savedPoses.stops.forEach((stop, i) => el('stops').append(new Option(stop.name, i)));
+  el('stops').hidden = !savedPoses.stops.length;
+  el('tour').hidden = savedPoses.stops.length < 2;
+}
+
+async function formSetup() {
+  if (!['127.0.0.1', 'localhost'].includes(location.hostname)) return;
+  try {
+    if (!(await getJson('./api/status')).authoring) return;
+  } catch { return; }
+  const dialog = el('project-dialog');
+  el('add').hidden = false;
+  el('add').onclick = () => { keys.clear(); dialog.showModal(); };
+  el('close').onclick = () => dialog.close();
+  el('project-form').onsubmit = async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const files = [data.get('splat'), data.get('settings'), ...data.getAll('collision')].filter(file => file.size);
+    const metadata = {
+      title: data.get('title').trim(), up: data.get('up'),
+      files: files.map(file => ({ name: file.name, size: file.size }))
+    };
+    const header = new TextEncoder().encode(JSON.stringify(metadata) + '\n');
+    const submit = form.querySelector('button[type=submit]');
+    const close = el('close');
+    submit.disabled = close.disabled = true;
+    el('form-status').textContent = 'Copying the project files…';
+    const hold = event => event.preventDefault();
+    dialog.addEventListener('cancel', hold);
+    try {
+      const response = await fetch('./api/projects', { method: 'POST', body: new Blob([header, ...files]),
+        headers: { 'Content-Type': 'application/octet-stream' } });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error);
+      location.href = './?project=' + encodeURIComponent(result.slug);
+    } catch (error) {
+      el('form-status').textContent = error.message;
+    } finally {
+      submit.disabled = close.disabled = false;
+      dialog.removeEventListener('cancel', hold);
+    }
+  };
+}
+
+async function playIntroLogo(reduceMotion) {
+  if (reduceMotion) return;
+  const video = el('intro-video');
+  const source = video.dataset.src;
+  if (!source) return;
+  const controller = new AbortController();
+  const options = { signal: controller.signal };
+  let timeout;
+  try {
+    await new Promise(resolve => {
+      timeout = setTimeout(resolve, 6500);
+      video.addEventListener('playing', () => { video.hidden = false; }, options);
+      video.addEventListener('ended', resolve, options);
+      video.addEventListener('error', resolve, options);
+      video.src = source;
+      video.play().catch(resolve);
+    });
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    video.pause();
+  }
+}
+
+async function playGifIntro(gif) {
+  gif.hidden = false;
+  gif.src = gif.dataset.src;
+  try {
+    await gif.decode();
+    await new Promise(resolve => setTimeout(resolve, 4000));
+  } catch {
+    gif.hidden = true;
+    await playIntroLogo(false);
+  }
+}
+
+function finishIntro() {
+  el('intro').hidden = true;
+  el('experience').classList.remove('is-intro');
+  el('viewer-header').hidden = false;
+}
+
+async function revealScene(logoReady, reduceMotion) {
+  const overview = home.overview;
+  setPose(overview);
+  const height = Number((home.height / 2).toFixed(2));
+  el('height').value = height;
+  const cutHeight = bounds.min.y + height;
+  setCut(cutHeight);
+  await logoReady;
+  if (reduceMotion) {
+    finishIntro();
+    return;
+  }
+  const feather = Math.min(home.size * .05, home.height * .29);
+  const origin = bounds.min.y - feather * .5;
+  const destination = cutHeight + feather * 1.5;
+  const overlay = el('intro');
+  const fadeStart = el('intro-gif').hidden ? .38 : .76;
+  const [x, y, z] = overview.target;
+  const dx = overview.position[0] - x;
+  const dz = overview.position[2] - z;
+  const radius = Math.hypot(dx, dz);
+  const bearing = Math.atan2(dx, dz);
+  const ease = t => t * t * (3 - 2 * t);
+  const clamp = t => Math.min(1, Math.max(0, t));
+  splatReveal[1] = origin;
+  splatReveal[2] = feather;
+  splatReveal[3] = 0;
+  overlay.style.backgroundColor = 'transparent';
+  let elapsed = 0;
+  let previousTime = performance.now();
+  await new Promise(resolve => {
+    function frame(now) {
+      // A slow first frame should still show the intermediate particle phase.
+      elapsed += Math.min(50, Math.max(0, now - previousTime));
+      previousTime = now;
+      const progress = clamp(elapsed / 2700);
+      const travel = ease(progress);
+      splatReveal[1] = origin + (destination - origin) * ease(clamp(progress / .86));
+      splatReveal[3] = progress;
+      const angle = bearing - .32 * (1 - travel);
+      const distance = radius * (.82 + .18 * travel);
+      setPose({
+        position: [x + Math.sin(angle) * distance, y + (overview.position[1] - y) * (.92 + .08 * travel),
+          z + Math.cos(angle) * distance],
+        target: overview.target,
+        fov: overview.fov
+      });
+      overlay.style.opacity = String(1 - ease(clamp((progress - fadeStart) / (1 - fadeStart))));
+      if (progress < 1) requestAnimationFrame(frame);
+      else resolve();
+    }
+    requestAnimationFrame(frame);
+  });
+  splatReveal[2] = 0;
+  finishIntro();
+}
+
+async function start() {
+  void formSetup();
+  const reduceMotion = motionPreference.matches;
+  const gif = el('intro-gif');
+  const useGif = Boolean(gif.dataset.src) && !reduceMotion;
+  const logoReady = useGif ? null : playIntroLogo(reduceMotion);
+  const slug = requestedProject || (await getJson('./projects/site.json').catch(() => null))?.defaultProject || 'demo';
+  if (!/^[a-z0-9][a-z0-9-]{0,100}$/.test(slug)) throw new Error('Invalid project link.');
+  const base = './projects/' + slug + '/';
+  project = await getJson(base + 'project.json');
+  const contentUrl = assetUrl(base, project.scene);
+  const [title, subtitle] = projectHeadings(project);
+  el('title').textContent = title;
+  el('subtitle').textContent = subtitle;
+  document.title = title + ' | Pixelspaces';
+  status('Loading ' + title + '…');
+  graphics();
+  const asset = await loadSplat(contentUrl);
+  scene = new pc.Entity('Gaussian splat');
+  const rotation = { supersplat: [0, 0, 180], z: [-90, 0, 0], y: [0, 0, 0] };
+  scene.setEulerAngles(...(rotation[project.up] || rotation.y));
+  scene.addComponent('gsplat', { asset, unified: true });
+  app.root.addChild(scene);
+  bounds = getBounds(asset);
+  const c = bounds.min.clone().lerp(bounds.min, bounds.max, .5);
+  const span = bounds.max.clone().sub(bounds.min);
+  const size = Math.max(span.x, span.y, span.z, .1);
+  cutEdge[1] = 14 / size;
+  introWave.set([c.x, c.z, 2 / Math.max(Math.hypot(span.x, span.z), .1)]);
+  home = { center: c, span, size, height: Math.max(span.y, .1), overview: {
+    position: [c.x + size * .58, c.y + size * .75, c.z + size * 1.07], target: [c.x, c.y, c.z], fov: 49
+  }};
+  camera.camera.nearClip = .025;
+  camera.camera.farClip = Math.max(200, size * 15);
+  el('height').min = 0;
+  el('height').max = Math.ceil(home.height * 20) / 20 + .05;
+  updateSettings(project.settings ? await getJson(assetUrl(base, project.settings)) : project.views || {});
+  modeButtons.forEach(button => button.onclick = () => setMode(button.dataset.mode));
+  el('height').oninput = event => setCut(Number(event.target.value) >= Number(event.target.max) ?
+    Infinity : bounds.min.y + Number(event.target.value));
+  el('reset').onclick = () => setMode(mode);
+  el('stops').onchange = event => {
+    if (!event.target.value) return;
+    stopTour();
+    goStop(Number(event.target.value));
+  };
+  el('tour').onclick = playTour;
+  el('image').onclick = () => canvas.toBlob(blob => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = slug + '.png';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  });
+  el('fullscreen').onclick = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await el('experience').requestFullscreen();
+    } catch { el('hint').textContent = 'Fullscreen is unavailable in this browser or embed.'; }
+  };
+  setupInputs();
+  setMode('overview');
+  status('');
+  await revealScene(logoReady || playGifIntro(gif), reduceMotion);
+  el('modes').hidden = el('controls').hidden = false;
+  const walkButton = modeButtons.find(button => button.dataset.mode === 'walk');
+  walkButton.title = 'This project needs collision files to enable Walk.';
+  if (project.collision) {
+    try {
+      const occupancy = await loadCollision(base, project.collision);
+      const start = locateWalkStart(occupancy);
+      if (!start) throw new Error('No clear walk start near the opening camera.');
+      collision = { occupancy, start };
+      walkButton.disabled = false;
+      walkButton.title = '';
+      updateNavigationHint();
+    } catch (error) {
+      walkButton.title = error.message;
+      el('hint').textContent = 'Walk unavailable. ' + error.message;
+    }
+  }
+}
+
+start().catch(error => {
+  finishIntro();
+  status(error.message);
+  console.error(error);
+});

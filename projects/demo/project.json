@@ -1,0 +1,88 @@
+{
+  "scene": "Tasting Room_Sample Scene.ply",
+  "up": "y",
+  "collision": "collision.voxel.json",
+  "bounds": {
+    "min": [
+      -4.65,
+      0,
+      -3.55
+    ],
+    "max": [
+      4.65,
+      2.95,
+      3.55
+    ]
+  },
+  "walkStart": {
+    "position": [
+      0.25,
+      1.57,
+      2.62
+    ],
+    "target": [
+      0.25,
+      1.55,
+      -2.4
+    ],
+    "fov": 54
+  },
+  "views": {
+    "annotations": [
+      {
+        "title": "Dining area",
+        "camera": {
+          "initial": {
+            "position": [
+              0.5,
+              1.57,
+              2.6
+            ],
+            "target": [
+              -2.8,
+              0.84,
+              0.8
+            ],
+            "fov": 54
+          }
+        }
+      },
+      {
+        "title": "Bar",
+        "camera": {
+          "initial": {
+            "position": [
+              -0.62,
+              1.57,
+              -0.3
+            ],
+            "target": [
+              3.1,
+              1,
+              -1.7
+            ],
+            "fov": 54
+          }
+        }
+      },
+      {
+        "title": "Back wall",
+        "camera": {
+          "initial": {
+            "position": [
+              0.4,
+              1.57,
+              1.6
+            ],
+            "target": [
+              0.3,
+              1.5,
+              -3.3
+            ],
+            "fov": 54
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#1c1c1c"><title>Pixelspaces Walkthroughs</title>
+<link rel="stylesheet" href="./viewer/style.css">
+</head>
+<body>
+<main id="experience" class="is-intro">
+  <canvas id="scene" aria-label="Interactive project walkthrough" tabindex="0"></canvas>
+  <div id="surface-marker" hidden aria-hidden="true"></div>
+  <div id="intro" aria-hidden="true">
+    <img id="intro-gif" data-src="./viewer/assets/intro-logo.gif" alt="" hidden>
+    <video id="intro-video" muted playsinline hidden></video>
+  </div>
+  <header id="viewer-header" hidden>
+    <div class="identity"><img src="./viewer/assets/wordmark-white.png" alt="Pixelspaces"><div><h1 id="title">Walkthroughs</h1><p id="subtitle"></p></div></div>
+    <button id="add" type="button" hidden>Add project</button>
+  </header>
+  <nav id="modes" aria-label="View mode" hidden>
+    <button data-mode="overview" aria-pressed="true">Overview</button>
+    <button data-mode="plan" aria-pressed="false">Plan</button>
+    <button data-mode="walk" aria-pressed="false" disabled>Walk</button>
+  </nav>
+  <aside id="status" role="status">Opening project…</aside>
+  <div id="movement" aria-label="Walk controls" hidden>
+    <button data-move="KeyW" aria-label="Forward">↑</button><br>
+    <button data-move="KeyA" aria-label="Left">←</button>
+    <button data-move="KeyS" aria-label="Back">↓</button>
+    <button data-move="KeyD" aria-label="Right">→</button>
+  </div>
+  <footer id="controls" hidden>
+    <div id="cutaway" class="cutaway"><label for="height">Cut height</label><input id="height" type="range" step="0.01"><output id="height-value" for="height">Full height</output></div>
+    <div class="tools">
+      <select id="stops" aria-label="Tour stops" hidden></select>
+      <button id="tour" hidden>Play tour</button>
+      <button id="reset">Reset view</button>
+      <button id="image">Save image</button>
+      <button id="fullscreen">Fullscreen</button>
+    </div>
+    <p id="hint"></p>
+  </footer>
+</main>
+<dialog id="project-dialog">
+  <form id="project-form">
+    <div class="dialog-heading"><h2>Add a project</h2><button id="close" type="button" aria-label="Close">×</button></div>
+    <label>Project name<input name="title" required maxlength="90" placeholder="e.g. Lucky Cat"></label>
+    <label>Splat file<input name="splat" type="file" required accept=".ply,.sog"></label>
+    <label>SuperSplat settings <small>Optional</small><input name="settings" type="file" accept=".json"></label>
+    <label>Collision files <small>Optional</small><input name="collision" type="file" multiple accept=".json,.bin"></label>
+    <label>Up axis<select name="up"><option value="supersplat">SuperSplat export</option><option value="z">Z up · 3ds Max / Spirula</option><option value="y">Y up · browser coordinates</option></select></label>
+    <p class="form-status" id="form-status" role="status">Choose both voxel files to enable Walk.</p>
+    <button class="primary" type="submit">Create project</button>
+  </form>
+</dialog>
+<script type="module" src="./viewer/viewer.js"></script>
+</body></html>

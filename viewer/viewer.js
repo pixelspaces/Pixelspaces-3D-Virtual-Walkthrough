@@ -1318,10 +1318,10 @@ async function start() {
     button.type = 'button';
     button.id = 'evening';
     button.textContent = 'Evening';
-    button.setAttribute('aria-pressed', 'false');
     button.onclick = () => {
       eveningEnabled = !eveningEnabled;
-      button.setAttribute('aria-pressed', String(eveningEnabled));
+      button.textContent = eveningEnabled ? 'Daytime' : 'Evening';
+      button.classList.toggle('primary', eveningEnabled);
     };
     el('reset').before(button);
   }

@@ -1318,10 +1318,11 @@ async function start() {
     button.type = 'button';
     button.id = 'evening';
     button.textContent = 'Evening';
-    button.onclick = () => {
+    button.onclick = event => {
       eveningEnabled = !eveningEnabled;
       button.textContent = eveningEnabled ? 'Daytime' : 'Evening';
       button.classList.toggle('primary', eveningEnabled);
+      if (event.detail > 0) canvas.focus({ preventScroll: true });
     };
     el('reset').before(button);
   }

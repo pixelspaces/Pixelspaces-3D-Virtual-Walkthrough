@@ -66,6 +66,9 @@ const introWave = new Float32Array(3);
 // Inward-facing planes in the XZ footprint. Each row is [normalX, normalZ, offset].
 const cropPlanes = new Float32Array(8 * 3);
 const interiorEye = new Float32Array(4); // Reference eye XYZ and floor colour reference height.
+const eveningView = new Float32Array(4);
+const eveningLights = new Float32Array(8);
+let eveningEnabled = false;
 const cropView = new Float32Array(4); // Edge count, bottom, Walk reveal, transition active.
 const smooth = t => t * t * (3 - 2 * t);
 const clamp01 = t => Math.max(0, Math.min(1, t));
@@ -136,6 +139,8 @@ function graphics() {
     uniform vec3 cropPlanes[8];
     uniform vec4 cropView;
     uniform vec4 interiorEye;
+    uniform vec4 eveningView; // Blend, exterior reference eye XYZ.
+    uniform vec4 eveningLights[2]; // Interior light position and radius.
 
     float footprintDistance(vec2 point) {
       float distance = 1e6;
@@ -144,6 +149,29 @@ function graphics() {
         distance = min(distance, dot(cropPlanes[i], vec3(point, 1.0)));
       }
       return distance;
+    }
+
+    vec3 eveningColour(vec3 center, vec3 daylight) {
+      daylight = max(daylight, vec3(0.0));
+      float luminance = dot(daylight, vec3(.2126, .7152, .0722));
+      vec3 fromEye = center - eveningView.yzw;
+      float distanceXZ = length(fromEye.xz);
+      float exterior = smoothstep(.5, 3.4, -footprintDistance(center.xz));
+      float sky = smoothstep(9.0, 28.0, distanceXZ) *
+                  smoothstep(-.09, .035, fromEye.y / max(distanceXZ, .1));
+      float horizon = 1.0 - smoothstep(.018, .16, abs(fromEye.y / max(distanceXZ, .1) - .025));
+      vec3 city = daylight * vec3(.37, .43, .62) + vec3(.015, .015, .042) * luminance;
+      vec3 dusk = mix(vec3(.27, .35, .68), vec3(.72, .42, .57), horizon * .65);
+      dusk *= .20 + .76 * luminance;
+      vec3 outsideColour = mix(city, dusk, sky * .86);
+
+      float warmth = 0.0;
+      for (int i = 0; i < 2; i++) {
+        float relativeDistance = distance(center, eveningLights[i].xyz) / eveningLights[i].w;
+        warmth = max(warmth, 1.0 - smoothstep(.05, 1.0, relativeDistance));
+      }
+      vec3 insideColour = daylight * mix(vec3(.59, .61, .73), vec3(.96, .78, .62), warmth);
+      return mix(insideColour, outsideColour, exterior);
     }
 
     float splatNoise(vec3 center) {
@@ -232,6 +260,9 @@ function graphics() {
           }
         }
       #endif
+      if (eveningView.x > 0.0) {
+        color.rgb = mix(color.rgb, eveningColour(worldCenter, color.rgb), eveningView.x);
+      }
       if (splatReveal.z > 0.0) {
         float variation = splatNoise(worldCenter);
         color.a *= smoothstep(0.0, 0.12, splatReveal.w);
@@ -263,6 +294,8 @@ function graphics() {
   material.setParameter('cropPlanes[0]', cropPlanes);
   material.setParameter('cropView', cropView);
   material.setParameter('interiorEye', interiorEye);
+  material.setParameter('eveningView', eveningView);
+  material.setParameter('eveningLights[0]', eveningLights);
   material.update();
   setCut(Infinity);
   app.on('update', tick);
@@ -411,6 +444,8 @@ function setMode(next, view) {
   clearSurfaceMarker();
   modeFlight = false;
   mode = next;
+  const eveningButton = el('evening');
+  if (eveningButton) eveningButton.hidden = next !== 'walk';
   airborne = false;
   jumpVelocity = 0;
   cropView[2] = next === 'walk' ? 1 : 0;
@@ -817,6 +852,10 @@ function playTour() {
 }
 
 function tick(dt) {
+  const showEvening = mode === 'walk' && eveningEnabled;
+  const eveningTarget = showEvening ? 1 : 0;
+  eveningView[0] = motionPreference.matches ? eveningTarget :
+    showEvening ? Math.min(1, eveningView[0] + dt * 2) : Math.max(0, eveningView[0] - dt * 2);
   if (pendingPick && !pickBusy && !drag && !moveFrame &&
       (pendingPick.click || performance.now() >= nextPickAt)) void updateSurfaceMarker();
   if (cutEdge[0] > 0 && !motionPreference.matches) {
@@ -1260,6 +1299,23 @@ async function start() {
   modeButtons.forEach(button => button.onclick = () => switchMode(button.dataset.mode));
   el('height').oninput = event => setCut(!explicitMax && Number(event.target.value) >= Number(event.target.max) ?
     Infinity : bounds.min.y + Number(event.target.value));
+  const evening = presentation?.evening;
+  if (cropView[0] > 0 && evening?.eye?.length === 3 && evening.eye.every(Number.isFinite) &&
+      evening.lights?.length === 2 && evening.lights.every(light =>
+        Array.isArray(light) && light.length === 4 && light.every(Number.isFinite) && light[3] > 0)) {
+    eveningView.set(evening.eye, 1);
+    eveningLights.set(evening.lights.flat());
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = 'evening';
+    button.textContent = 'Evening';
+    button.setAttribute('aria-pressed', 'false');
+    button.onclick = () => {
+      eveningEnabled = !eveningEnabled;
+      button.setAttribute('aria-pressed', String(eveningEnabled));
+    };
+    el('reset').before(button);
+  }
   el('reset').onclick = () => { if (!modeFlight) setMode(mode); };
   el('stops').onchange = event => {
     if (modeFlight || !event.target.value) return;

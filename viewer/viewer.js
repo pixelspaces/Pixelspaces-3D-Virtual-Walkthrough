@@ -80,7 +80,7 @@ function graphics() {
   chunks.set('gsplatModifyVS', `
     // Cut height, reveal height, edge width and intro progress.
     uniform vec4 splatReveal;
-    // Highlight width, world-space frequency and two drifting phases.
+    // Particle-edge width and two drifting phases.
     uniform vec4 cutEdge;
     // Ground-plane centre and inverse distance to the footprint's corner.
     uniform vec3 introWave;
@@ -101,6 +101,25 @@ function graphics() {
       vec3 seed = fract(center * 11.71) * 41.19;
       return fract(sin(dot(seed, vec3(12.9898, 78.233, 45.164))) * 43758.5453);
     }
+
+    // The leading edge is kept narrow. Its noise is stable in world space.
+    float edgeDistance(vec3 center) {
+      float front = splatReveal.z > 0.0 ? min(splatReveal.y, splatReveal.x) : splatReveal.x;
+      float ripple = sin(dot(center.xz, vec2(3.2, 1.7)) - cutEdge.z);
+      return (front - center.y) / max(cutEdge.x, .001) + ripple * .085;
+    }
+
+    float particleMask(float distance, float seed) {
+      float density = 1.0 - smoothstep(-.04, .48, -distance);
+      return step(seed, density * .74) * (1.0 - smoothstep(.10, .45, distance));
+    }
+
+    float restoreProgress(vec3 center, float outside, float aboveCut) {
+      float distance = max(outside, aboveCut);
+      float spread = 1.0 - exp(-distance * .15);
+      return cropView.z - (.08 + .52 * spread + .29 * splatNoise(center));
+    }
+
     void modifySplatCenter(inout vec3 center) {}
     void modifySplatRotationScale(vec3 originalCenter, vec3 modifiedCenter,
                                   inout vec4 rotation, inout vec3 scale) {
@@ -109,10 +128,26 @@ function graphics() {
         float radius = max(.2, edge * .9 + .18);
         scale = mix(min(scale, vec3(radius)), scale, smoothstep(0.1, 0.98, cropView.z));
       }
-      if (splatReveal.z > 0.0) {
-        float radius = splatReveal.z * 0.016;
-        float solid = smoothstep(0.30, 0.96, splatReveal.w);
-        scale = mix(min(scale, vec3(radius)), scale, solid);
+      if (cutEdge.x > 0.0) {
+        float distance = edgeDistance(modifiedCenter);
+        if (distance > -.55 && distance < .42) {
+          float seed = splatNoise(modifiedCenter);
+          float size = clamp(cutEdge.x * mix(.025, .078, seed), .003, .026);
+          float grain = 1.0 - smoothstep(.02, .38, distance);
+          scale = mix(scale, vec3(size), grain);
+        }
+      }
+      if (cropView.w > 0.0 && cropView.z > 0.0 && cropView.z < 1.0) {
+        float outside = cropView.x > 0.0 ?
+          max(-footprintDistance(modifiedCenter.xz), cropView.y - modifiedCenter.y) : 0.0;
+        float aboveCut = modifiedCenter.y - splatReveal.x;
+        if (outside > 0.0 || aboveCut > 0.0) {
+          float progress = restoreProgress(modifiedCenter, outside, aboveCut);
+          if (progress > -.045 && progress < .14) {
+            float size = mix(.010, .025, splatNoise(modifiedCenter));
+            scale = mix(vec3(size), scale, smoothstep(.025, .14, progress));
+          }
+        }
       }
     }
     void modifySplatColor(vec3 worldCenter, inout vec4 color) {
@@ -121,19 +156,17 @@ function graphics() {
       if (cropView.x > 0.0 && cropView.z < 1.0) {
         outside = max(-footprintDistance(worldCenter.xz), cropView.y - worldCenter.y);
       }
-      if (belowCut < 0.0 || outside > 0.0) {
-        if (cropView.w == 0.0) {
-          color.a = 0.0;
-          return;
-        }
-        float variation = splatNoise(worldCenter);
-        float distance = max(outside, -belowCut);
-        float spread = 1.0 - exp(-distance * .15);
-        float threshold = .08 + .52 * spread + .29 * variation;
-        float visibility = smoothstep(threshold, threshold + .1, cropView.z);
-        color.a *= visibility;
-        color.rgb = mix(color.rgb, vec3(.24, .52, 1.0) + color.rgb * .26,
-                        .22 * (1.0 - smoothstep(.5, 1.0, visibility)));
+      float distance = edgeDistance(worldCenter);
+      bool restoring = cropView.w > 0.0 && (outside > 0.0 || belowCut < 0.0);
+      if (restoring) {
+        float progress = restoreProgress(worldCenter, outside, -belowCut);
+        float fill = smoothstep(.015, .14, progress);
+        float spark = smoothstep(-.045, .012, progress) * (1.0 - fill);
+        color.a = max(color.a * fill, spark * .72);
+        color.rgb = mix(color.rgb, vec3(.56, .73, 1.0), spark * .9);
+      } else if (outside > 0.0 || (belowCut < 0.0 && (cutEdge.x == 0.0 || distance < -.5))) {
+        color.a = 0.0;
+        return;
       }
       #if SH_BANDS > 0
         if (cropView.x > 0.0 && cropView.z < 1.0 && outside <= 0.0) {
@@ -152,8 +185,7 @@ function graphics() {
       #endif
       if (splatReveal.z > 0.0) {
         float variation = splatNoise(worldCenter);
-        float layer = (splatReveal.y - worldCenter.y) / splatReveal.z - variation;
-        color.a *= smoothstep(0.0, 0.18, splatReveal.w) * smoothstep(-0.1, 0.45, layer);
+        color.a *= smoothstep(0.0, 0.12, splatReveal.w);
         float distanceFromMiddle = length((worldCenter.xz - introWave.xy) * introWave.z);
         float radius = mix(-0.06, 1.14, smoothstep(0.14, 0.88, splatReveal.w));
         float offset = distanceFromMiddle - radius + (variation - 0.5) * 0.05;
@@ -162,14 +194,17 @@ function graphics() {
                               * (1.0 - smoothstep(0.77, 0.97, splatReveal.w));
         color.rgb = mix(color.rgb, vec3(0.24, 0.52, 1.0) + color.rgb * 0.26, band * strength);
       }
-      if (belowCut >= 0.0 && belowCut < cutEdge.x) {
-        vec2 p = worldCenter.xz * cutEdge.y;
-        float wave = 0.5 + 0.28 * sin(dot(p, vec2(0.83, 0.55)) - cutEdge.z)
-                         + 0.22 * sin(dot(p, vec2(-0.71, 1.38)) + cutEdge.w);
-        float rim = 1.0 - smoothstep(0.0, cutEdge.x, belowCut);
-        float amount = rim * mix(0.14, 0.65, smoothstep(0.05, 0.95, wave));
-        amount *= smoothstep(0.65, 0.98, splatReveal.w);
-        color.rgb = mix(color.rgb, vec3(0.3, 0.54, 1.0) + color.rgb * 0.28, amount);
+      if (!restoring && cutEdge.x > 0.0 && distance < 1.0) {
+        float seed = splatNoise(worldCenter);
+        float fill = smoothstep(.035, .31, distance);
+        float spark = particleMask(distance, seed);
+        float flicker = .74 + .26 * sin(seed * 19.0 + cutEdge.z * 6.0 + cutEdge.w * 2.0);
+        float introOpacity = smoothstep(0.0, .12, splatReveal.w);
+        color.a = max(color.a * fill, spark * (.46 + .44 * flicker) * introOpacity);
+        float rim = smoothstep(-.16, .08, distance) * (1.0 - smoothstep(.26, .95, distance));
+        color.rgb = mix(color.rgb, vec3(.30, .51, .93), rim * .29);
+        color.rgb = mix(color.rgb, mix(vec3(.32, .56, 1.0), vec3(.77, .87, 1.0), seed),
+                        spark * (1.0 - fill) * .93);
       }
     }
   `);
@@ -941,7 +976,6 @@ async function start() {
   const c = bounds.min.clone().lerp(bounds.min, bounds.max, .5);
   const span = bounds.max.clone().sub(bounds.min);
   const size = Math.max(span.x, span.y, span.z, .1);
-  cutEdge[1] = 14 / size;
   introWave.set([c.x, c.z, 2 / Math.max(Math.hypot(span.x, span.z), .1)]);
   const height = Math.max(span.y, .1);
   const presentation = project.presentation;

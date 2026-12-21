@@ -57,7 +57,7 @@ let picker, pendingPick, pickBusy = false, nextPickAt = 0;
 let modeFlight = false;
 let walkLook = false;
 let walkClickTimer;
-let jumpHeight = 0, jumpVelocity = 0;
+let airborne = false, jumpVelocity = 0;
 let viewRevision = 0, preparedRevision = -1, pickEpoch = 0;
 // PlayCanvas shares this array with the draw material. Keep the same reference.
 const splatReveal = new Float32Array([1e20, 0, 0, 1]);
@@ -70,6 +70,10 @@ const cropView = new Float32Array(4); // Edge count, bottom, Walk reveal, transi
 const smooth = t => t * t * (3 - 2 * t);
 const clamp01 = t => Math.max(0, Math.min(1, t));
 const walkEye = 1.55;
+const walkFoot = walkEye + .035;
+const jumpHeight = .8;
+const jumpGravity = 12;
+const bodyOffsets = [[0, 0], [.20, 0], [-.20, 0], [0, .20], [0, -.20]];
 const pointerSpeed = 0.22;
 const DEG = Math.PI / 180;
 
@@ -403,7 +407,8 @@ function setMode(next, view) {
   clearSurfaceMarker();
   modeFlight = false;
   mode = next;
-  jumpHeight = jumpVelocity = 0;
+  airborne = false;
+  jumpVelocity = 0;
   cropView[2] = next === 'walk' ? 1 : 0;
   cropView[3] = 0;
   modeButtons.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
@@ -537,38 +542,63 @@ function walkPosition(occupancy, x, z, fromY, drop) {
   const surface = new pc.Vec3();
   const ray = new pc.Ray(new pc.Vec3(x, fromY, z), new pc.Vec3(0, -1, 0));
   if (!occupancy.raycast(ray, drop, surface)) return null;
-  const eye = surface.y + walkEye + .035;
+  const eye = surface.y + walkFoot;
   return walkBodyClear(occupancy, x, eye, z) ? new pc.Vec3(x, eye, z) : null;
 }
 
 function walkBodyClear(occupancy, x, eye, z) {
   const size = occupancy.voxelSize;
-  const bottom = eye - walkEye - .035 + Math.max(.10, size * 1.2);
+  const bottom = eye - walkFoot + Math.max(.10, size * 1.2);
   const point = new pc.Vec3();
   for (let y = bottom; y <= eye + .12; y += Math.max(size * .9, .035)) {
-    for (const [dx, dz] of [[0, 0], [.20, 0], [-.20, 0], [0, .20], [0, -.20]]) {
+    for (const [dx, dz] of bodyOffsets) {
       if (occupancy.isSolid(point.set(x + dx, y, z + dz))) return false;
     }
   }
   return true;
 }
 
-function updateJump(occupancy, position, groundY, dt) {
-  jumpVelocity -= 12 * dt;
-  const next = Math.max(0, jumpHeight + jumpVelocity * dt);
-  if (next > jumpHeight) {
-    // Check each section of the upward path so thin ceilings stop the jump.
-    const steps = Math.ceil((next - jumpHeight) / Math.max(.015, occupancy.voxelSize * .5));
-    for (let i = 1; i <= steps; i++) {
-      const height = jumpHeight + (next - jumpHeight) * i / steps;
-      if (!walkBodyClear(occupancy, position.x, groundY + height, position.z)) {
+function landingEye(occupancy, x, z, fromEye, drop) {
+  const feet = fromEye - walkFoot;
+  const surface = new pc.Vec3();
+  const ray = new pc.Ray(new pc.Vec3(), new pc.Vec3(0, -1, 0));
+  let highest = -Infinity;
+  for (const [dx, dz] of bodyOffsets) {
+    ray.origin.set(x + dx, feet + .005, z + dz);
+    if (occupancy.raycast(ray, drop + .005, surface) && surface.y <= feet + .005) {
+      highest = Math.max(highest, surface.y + walkFoot);
+    }
+  }
+  return highest;
+}
+
+function updateJump(occupancy, position, dt) {
+  if (jumpVelocity > 0) {
+    const riseTime = Math.min(dt, jumpVelocity / jumpGravity);
+    const rise = (jumpVelocity - .5 * jumpGravity * riseTime) * riseTime;
+    const steps = Math.max(1, Math.ceil(rise / Math.max(.015, occupancy.voxelSize * .5)));
+    const step = rise / steps;
+    for (let i = 0; i < steps; i++) {
+      if (!walkBodyClear(occupancy, position.x, position.y + step, position.z)) {
         jumpVelocity = 0;
         return;
       }
+      position.y += step;
     }
+    jumpVelocity = Math.max(0, jumpVelocity - jumpGravity * riseTime);
+    dt -= riseTime;
   }
-  jumpHeight = next;
-  if (!jumpHeight) jumpVelocity = 0;
+  if (dt <= 0) return;
+  const drop = (.5 * jumpGravity * dt - jumpVelocity) * dt;
+  const landing = landingEye(occupancy, position.x, position.z, position.y, drop);
+  if (Number.isFinite(landing)) {
+    position.y = landing;
+    airborne = false;
+    jumpVelocity = 0;
+  } else {
+    position.y -= drop;
+    jumpVelocity -= jumpGravity * dt;
+  }
 }
 
 function locateWalkStart(occupancy) {
@@ -793,12 +823,10 @@ function tick(dt) {
   const pressed = (...codes) => codes.some(code => keys.has(code) || [...movementButtons.values()].includes(code));
   const forward = Number(pressed('KeyW', 'ArrowUp')) - Number(pressed('KeyS', 'ArrowDown'));
   const side = Number(pressed('KeyD', 'ArrowRight')) - Number(pressed('KeyA', 'ArrowLeft'));
-  const jumping = jumpHeight > 0 || jumpVelocity !== 0;
-  if (!forward && !side && !jumping) return;
+  if (!forward && !side && !airborne) return;
   const stepTime = Math.min(dt, .035);
   const p = pose.position;
   const occupancy = collision.occupancy;
-  let groundY = p.y - jumpHeight;
   if (forward || side) {
     const speed = pressed('KeyC') ? 1.05 : pressed('ShiftLeft', 'ShiftRight') ? 3.45 : 2.15;
     const rate = stepTime * speed / Math.hypot(forward, side);
@@ -807,15 +835,25 @@ function tick(dt) {
     const dz = rate * (forward * cos + side * sin);
     for (const [stepX, stepZ] of [[dx, 0], [0, dz]]) {
       if (!stepX && !stepZ) continue;
-      const dest = walkPosition(occupancy, p.x + stepX, p.z + stepZ, groundY - walkEye + .27, .67);
-      if (!dest || (jumpHeight && !walkBodyClear(occupancy, dest.x, dest.y + jumpHeight, dest.z))) continue;
-      p.x = dest.x;
-      p.z = dest.z;
-      groundY = dest.y;
+      const x = p.x + stepX;
+      const z = p.z + stepZ;
+      if (!airborne) {
+        const dest = walkPosition(occupancy, x, z, p.y - walkEye + .27, .67);
+        if (dest) {
+          p.copy(dest);
+          continue;
+        }
+      }
+      // Airborne movement can cross above a table. Keep a reachable surface
+      // beneath the body so jumps cannot escape the collision volume.
+      const support = landingEye(occupancy, x, z, p.y, 1.8);
+      if (!Number.isFinite(support) || !walkBodyClear(occupancy, x, p.y, z)) continue;
+      p.x = x;
+      p.z = z;
+      airborne = true;
     }
   }
-  if (jumping) updateJump(occupancy, p, groundY, stepTime);
-  p.y = groundY + jumpHeight;
+  if (airborne) updateJump(occupancy, p, stepTime);
   lookFromWalk();
 }
 
@@ -845,7 +883,10 @@ function setupInputs() {
         event.altKey || event.ctrlKey || event.metaKey) return;
     if ((code === 'Space' || event.key === ' ') && !event.target.matches?.('button,summary,a')) {
       event.preventDefault();
-      if (!event.repeat && !jumpHeight && !jumpVelocity) jumpVelocity = 3.5;
+      if (!event.repeat && !airborne) {
+        airborne = true;
+        jumpVelocity = Math.sqrt(2 * jumpGravity * jumpHeight);
+      }
       return;
     }
     if (code === 'KeyR') {

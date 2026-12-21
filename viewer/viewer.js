@@ -170,7 +170,16 @@ function graphics() {
         float relativeDistance = distance(center, eveningLights[i].xyz) / eveningLights[i].w;
         warmth = max(warmth, 1.0 - smoothstep(.05, 1.0, relativeDistance));
       }
-      vec3 insideColour = daylight * mix(vec3(.59, .61, .73), vec3(.96, .78, .62), warmth);
+      vec3 insideColour = daylight * mix(vec3(.59, .61, .73), vec3(1.02, .83, .65), warmth);
+      // Pick up the warm highlights already captured in the overhead fixtures.
+      // The dark fabric and the neutral ceiling stay outside this highlight mask.
+      float overhead = smoothstep(.57, 1.05, fromEye.y);
+      float amber = smoothstep(.025, .26, daylight.r - daylight.b) *
+                    smoothstep(.15, .55, daylight.r);
+      float fixture = overhead * amber;
+      float hotCore = smoothstep(.45, .85, luminance);
+      vec3 glow = mix(vec3(1.0, .51, .12), vec3(1.0, .83, .53), hotCore);
+      insideColour += glow * fixture * (.30 + .45 * hotCore);
       return mix(insideColour, outsideColour, exterior);
     }
 

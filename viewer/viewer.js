@@ -24,6 +24,7 @@ const cutEdge = new Float32Array(4);
 const introWave = new Float32Array(3);
 // Inward-facing planes in the XZ footprint. Each row is [normalX, normalZ, offset].
 const cropPlanes = new Float32Array(8 * 3);
+const interiorEye = new Float32Array(4); // Reference eye XYZ and floor colour reference height.
 const cropView = new Float32Array(4); // Edge count, bottom, Walk reveal, transition active.
 const smooth = t => t * t * (3 - 2 * t);
 const clamp01 = t => Math.max(0, Math.min(1, t));
@@ -85,6 +86,7 @@ function graphics() {
     uniform vec3 introWave;
     uniform vec3 cropPlanes[8];
     uniform vec4 cropView;
+    uniform vec4 interiorEye;
 
     float footprintDistance(vec2 point) {
       float distance = 1e6;
@@ -133,6 +135,21 @@ function graphics() {
         color.rgb = mix(color.rgb, vec3(.24, .52, 1.0) + color.rgb * .26,
                         .22 * (1.0 - smoothstep(.5, 1.0, visibility)));
       }
+      #if SH_BANDS > 0
+        if (cropView.x > 0.0 && cropView.z < 1.0 && outside <= 0.0) {
+          float floorWeight = (1.0 - smoothstep(interiorEye.w + .15, interiorEye.w + .55, worldCenter.y))
+                            * (1.0 - smoothstep(.05, .95, cropView.z));
+          if (floorWeight > 0.0) {
+            vec3 coefficients[SH_COEFFS];
+            float shScale;
+            readSHData(coefficients, shScale);
+            vec3 fromEye = worldCenter - interiorEye.xyz;
+            vec3 referenceDir = normalize(quatRotateInv(model_rotation, fromEye));
+            vec3 referenceColour = getColor().rgb + evalSH(coefficients, referenceDir) * shScale;
+            color.rgb = mix(color.rgb, referenceColour, floorWeight);
+          }
+        }
+      #endif
       if (splatReveal.z > 0.0) {
         float variation = splatNoise(worldCenter);
         float layer = (splatReveal.y - worldCenter.y) / splatReveal.z - variation;
@@ -161,6 +178,7 @@ function graphics() {
   material.setParameter('introWave', introWave);
   material.setParameter('cropPlanes[0]', cropPlanes);
   material.setParameter('cropView', cropView);
+  material.setParameter('interiorEye', interiorEye);
   material.update();
   setCut(Infinity);
   app.on('update', tick);
@@ -187,7 +205,11 @@ function configureCrop() {
     cropPlanes.set([nx, nz, -nx * x - nz * z], i * 3);
   }
   cropView[0] = points.length;
-  cropView[1] = bounds.min.y - 1.6;
+  cropView[1] = bounds.min.y - 3;
+  const eye = project.walkStart?.position || [bounds.min.x, bounds.min.y + walkEye, bounds.max.z];
+  const target = project.walkStart?.target;
+  const heading = target ? vector(target).sub(vector(eye)).normalize() : new pc.Vec3(0, 0, -1);
+  interiorEye.set([eye[0] - heading.x * 1.4, eye[1], eye[2] - heading.z * 1.4, bounds.min.y]);
 }
 
 function applyCut(worldHeight) {

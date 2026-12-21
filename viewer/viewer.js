@@ -16,11 +16,17 @@ const status = message => {
 let app, camera, scene, project, home, bounds, collision, savedPoses, mode, pose, tour;
 let yaw = 0, pitch = 0, drag, moveFrame, planZoom = 1;
 let picker, pendingPick, pickBusy = false, nextPickAt = 0;
+let modeFlight = false;
 let viewRevision = 0, preparedRevision = -1, pickEpoch = 0;
 // PlayCanvas shares this array with the draw material. Keep the same reference.
 const splatReveal = new Float32Array([1e20, 0, 0, 1]);
 const cutEdge = new Float32Array(4);
 const introWave = new Float32Array(3);
+// Inward-facing planes in the XZ footprint. Each row is [normalX, normalZ, offset].
+const cropPlanes = new Float32Array(8 * 3);
+const cropView = new Float32Array(4); // Edge count, bottom, Walk reveal, transition active.
+const smooth = t => t * t * (3 - 2 * t);
+const clamp01 = t => Math.max(0, Math.min(1, t));
 const walkEye = 1.55;
 const pointerSpeed = 0.22;
 const DEG = Math.PI / 180;
@@ -77,9 +83,30 @@ function graphics() {
     uniform vec4 cutEdge;
     // Ground-plane centre and inverse distance to the footprint's corner.
     uniform vec3 introWave;
+    uniform vec3 cropPlanes[8];
+    uniform vec4 cropView;
+
+    float footprintDistance(vec2 point) {
+      float distance = 1e6;
+      for (int i = 0; i < 8; i++) {
+        if (float(i) >= cropView.x) break;
+        distance = min(distance, dot(cropPlanes[i], vec3(point, 1.0)));
+      }
+      return distance;
+    }
+
+    float splatNoise(vec3 center) {
+      vec3 seed = fract(center * 11.71) * 41.19;
+      return fract(sin(dot(seed, vec3(12.9898, 78.233, 45.164))) * 43758.5453);
+    }
     void modifySplatCenter(inout vec3 center) {}
     void modifySplatRotationScale(vec3 originalCenter, vec3 modifiedCenter,
                                   inout vec4 rotation, inout vec3 scale) {
+      if (cropView.x > 0.0 && cropView.z < 1.0 && max(scale.x, max(scale.y, scale.z)) > .08) {
+        float edge = footprintDistance(modifiedCenter.xz);
+        float radius = max(.08, edge * .48);
+        scale = mix(min(scale, vec3(radius)), scale, smoothstep(0.1, 0.98, cropView.z));
+      }
       if (splatReveal.z > 0.0) {
         float radius = splatReveal.z * 0.016;
         float solid = smoothstep(0.30, 0.96, splatReveal.w);
@@ -88,13 +115,26 @@ function graphics() {
     }
     void modifySplatColor(vec3 worldCenter, inout vec4 color) {
       float belowCut = splatReveal.x - worldCenter.y;
-      if (belowCut < 0.0) {
-        color.a = 0.0;
-        return;
+      float outside = 0.0;
+      if (cropView.x > 0.0 && cropView.z < 1.0) {
+        outside = max(-footprintDistance(worldCenter.xz), cropView.y - worldCenter.y);
+      }
+      if (belowCut < 0.0 || outside > 0.0) {
+        if (cropView.w == 0.0) {
+          color.a = 0.0;
+          return;
+        }
+        float variation = splatNoise(worldCenter);
+        float distance = max(outside, -belowCut);
+        float spread = 1.0 - exp(-distance * .15);
+        float threshold = .08 + .52 * spread + .29 * variation;
+        float visibility = smoothstep(threshold, threshold + .1, cropView.z);
+        color.a *= visibility;
+        color.rgb = mix(color.rgb, vec3(.24, .52, 1.0) + color.rgb * .26,
+                        .22 * (1.0 - smoothstep(.5, 1.0, visibility)));
       }
       if (splatReveal.z > 0.0) {
-        vec3 seed = fract(worldCenter * 11.71) * 41.19;
-        float variation = fract(sin(dot(seed, vec3(12.9898, 78.233, 45.164))) * 43758.5453);
+        float variation = splatNoise(worldCenter);
         float layer = (splatReveal.y - worldCenter.y) / splatReveal.z - variation;
         color.a *= smoothstep(0.0, 0.18, splatReveal.w) * smoothstep(-0.1, 0.45, layer);
         float distanceFromMiddle = length((worldCenter.xz - introWave.xy) * introWave.z);
@@ -105,7 +145,7 @@ function graphics() {
                               * (1.0 - smoothstep(0.77, 0.97, splatReveal.w));
         color.rgb = mix(color.rgb, vec3(0.24, 0.52, 1.0) + color.rgb * 0.26, band * strength);
       }
-      if (belowCut < cutEdge.x) {
+      if (belowCut >= 0.0 && belowCut < cutEdge.x) {
         vec2 p = worldCenter.xz * cutEdge.y;
         float wave = 0.5 + 0.28 * sin(dot(p, vec2(0.83, 0.55)) - cutEdge.z)
                          + 0.22 * sin(dot(p, vec2(-0.71, 1.38)) + cutEdge.w);
@@ -119,6 +159,8 @@ function graphics() {
   material.setParameter('splatReveal', splatReveal);
   material.setParameter('cutEdge', cutEdge);
   material.setParameter('introWave', introWave);
+  material.setParameter('cropPlanes[0]', cropPlanes);
+  material.setParameter('cropView', cropView);
   material.update();
   setCut(Infinity);
   app.on('update', tick);
@@ -126,12 +168,39 @@ function graphics() {
   app.start();
 }
 
-function setCut(worldHeight) {
+function configureCrop() {
+  const points = project.presentation?.footprint;
+  if (!Array.isArray(points) || points.length < 3 || points.length > 8 ||
+      !points.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) return;
+  const area = points.reduce((sum, [x, z], i) => {
+    const [nextX, nextZ] = points[(i + 1) % points.length];
+    return sum + x * nextZ - nextX * z;
+  }, 0);
+  if (!area) return;
+  for (let i = 0; i < points.length; i++) {
+    const [x, z] = points[i];
+    const [nextX, nextZ] = points[(i + 1) % points.length];
+    const length = Math.hypot(nextX - x, nextZ - z);
+    if (!length) return;
+    const nx = Math.sign(area) * (z - nextZ) / length;
+    const nz = Math.sign(area) * (nextX - x) / length;
+    cropPlanes.set([nx, nz, -nx * x - nz * z], i * 3);
+  }
+  cropView[0] = points.length;
+  cropView[1] = bounds.min.y - .24;
+}
+
+function applyCut(worldHeight) {
   const finite = Number.isFinite(worldHeight);
   splatReveal[0] = finite ? worldHeight : 1e20;
+  cutEdge[0] = finite ? home.height * .055 * (1 - cropView[2]) : 0;
+  return finite;
+}
+
+function setCut(worldHeight) {
+  const finite = applyCut(worldHeight);
   viewRevision++;
   clearSurfaceMarker();
-  cutEdge[0] = finite ? home.height * 0.055 : 0;
   el('height-value').textContent = finite ? (worldHeight - bounds.min.y).toFixed(2) + ' m' : 'Full height';
 }
 
@@ -185,9 +254,8 @@ function setPose(view) {
 function applyView() {
   viewRevision++;
   el('surface-marker').hidden = true;
-  const aspect = canvas.clientWidth / Math.max(canvas.clientHeight, 1);
-  camera.camera.projection = mode === 'plan' ? pc.PROJECTION_ORTHOGRAPHIC : pc.PROJECTION_PERSPECTIVE;
-  camera.camera.orthoHeight = Math.max(home.span.z, home.span.x / Math.max(.3, aspect)) * .70 * planZoom;
+  camera.camera.projection = mode === 'plan' && !modeFlight ? pc.PROJECTION_ORTHOGRAPHIC : pc.PROJECTION_PERSPECTIVE;
+  camera.camera.orthoHeight = planHalfHeight(planZoom);
   camera.camera.fov = pose.fov;
   camera.setPosition(pose.position);
   camera.lookAt(pose.target);
@@ -207,30 +275,120 @@ function updateNavigationHint() {
   }[mode];
 }
 
+function planHalfHeight(zoom) {
+  const aspect = canvas.clientWidth / Math.max(canvas.clientHeight, 1);
+  return Math.max(home.span.z, home.span.x / Math.max(.3, aspect)) * .70 * zoom;
+}
+
+function planView() {
+  const c = home.center;
+  return { position: [c.x, c.y + home.size * 8, c.z + .001], target: [c.x, c.y, c.z] };
+}
+
+function modeView(next) {
+  if (next === 'walk') return collision.start;
+  if (next === 'plan') return planView();
+  return savedPoses?.initial || home.overview;
+}
+
+function modeHeight(next) {
+  if (next === 'walk') return Infinity;
+  if (next === 'plan') return Math.min(home.maxCut, home.height * .75, 1.35);
+  return home.overviewCut;
+}
+
 function setMode(next, view) {
   if (next === 'walk' && !collision) return;
   stopTour();
   clearSurfaceMarker();
+  modeFlight = false;
   mode = next;
+  cropView[2] = next === 'walk' ? 1 : 0;
+  cropView[3] = 0;
   modeButtons.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
   el('cutaway').hidden = next === 'walk';
   el('movement').hidden = next !== 'walk';
+  el('height').disabled = false;
   updateNavigationHint();
-  if (mode === 'walk') {
-    setCut(Infinity);
-    setPose(view || collision.start);
-  } else if (mode === 'plan') {
-    planZoom = 1;
-    const c = home.center;
-    setPose({ position: [c.x, c.y + home.size * 2, c.z + .001], target: [c.x, c.y, c.z] });
-    const height = Math.min(home.height * .75, 1.35);
-    el('height').value = height;
-    setCut(bounds.min.y + height);
-  } else {
-    el('height').value = el('height').max;
-    setCut(Infinity);
-    setPose(view || savedPoses?.initial || home.overview);
+  if (next === 'plan') planZoom = 1;
+  const height = modeHeight(next);
+  el('height').value = Number.isFinite(height) ? height : el('height').max;
+  setCut(bounds.min.y + height);
+  setPose(view || modeView(next));
+}
+
+function perspectiveFov(halfHeight, view) {
+  const distance = vector(view.position).distance(vector(view.target));
+  return 2 * Math.atan(halfHeight / distance) / DEG;
+}
+
+function switchMode(next, view) {
+  if (next === 'walk' && !collision) return;
+  if (motionPreference.matches || (!modeFlight && mode === next)) {
+    setMode(next, view);
+    return;
   }
+  stopTour();
+  clearSurfaceMarker();
+  const from = copyPose();
+  const to = { ...(view || modeView(next)) };
+  if (mode === 'plan' && !modeFlight) from.fov = perspectiveFov(planHalfHeight(planZoom), from);
+  if (next === 'plan') to.fov = perspectiveFov(planHalfHeight(1), to);
+  const oldHeight = splatReveal[0] < 1e19 ? splatReveal[0] - bounds.min.y : modeHeight(next);
+  const newHeight = modeHeight(next);
+  const fallback = home.maxCut;
+  const fromHeight = Number.isFinite(oldHeight) ? oldHeight : fallback;
+  const toHeight = Number.isFinite(newHeight) ? newHeight : fallback;
+  const fromWalk = cropView[2];
+  const toWalk = next === 'walk' ? 1 : 0;
+  const angles = v => {
+    const direction = vector(v.target).sub(vector(v.position));
+    const distance = direction.length();
+    direction.normalize();
+    return [Math.atan2(direction.x, direction.z), Math.asin(direction.y), distance];
+  };
+  const [yawA, pitchA, distanceA] = angles(from);
+  const [yawB, pitchB, distanceB] = angles(to);
+  const bearing = Math.atan2(Math.sin(yawB - yawA), Math.cos(yawB - yawA));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const planFlight = mode === 'plan' || next === 'plan';
+  const scaleA = distanceA * Math.tan(from.fov * DEG / 2);
+  const scaleB = distanceB * Math.tan((to.fov || 55) * DEG / 2);
+  const started = performance.now();
+
+  modeFlight = true;
+  cropView[3] = 1;
+  el('height').disabled = true;
+  function frame(now) {
+    const progress = clamp01((now - started) / 1700);
+    if (progress === 1) {
+      setMode(next, view);
+      return;
+    }
+    const eased = smooth(progress);
+    const yaw = yawA + bearing * eased;
+    const pitch = mix(pitchA, pitchB, eased);
+    const distance = planFlight ? distanceA * Math.pow(distanceB / distanceA, eased) :
+      mix(distanceA, distanceB, eased);
+    const horizontal = Math.cos(pitch) * distance;
+    const direction = [Math.sin(yaw) * horizontal, Math.sin(pitch) * distance, Math.cos(yaw) * horizontal];
+    let position, target, fov;
+    if (planFlight) {
+      target = from.target.map((value, i) => mix(value, to.target[i], eased));
+      position = target.map((value, i) => value - direction[i]);
+      const scale = scaleA * Math.pow(scaleB / scaleA, eased);
+      fov = 2 * Math.atan(scale / distance) / DEG;
+    } else {
+      position = from.position.map((value, i) => mix(value, to.position[i], eased));
+      target = position.map((value, i) => value + direction[i]);
+      fov = mix(from.fov, to.fov || 55, eased);
+    }
+    cropView[2] = mix(fromWalk, toWalk, smooth(clamp01((progress - .17) / .77)));
+    applyCut(bounds.min.y + mix(fromHeight, toHeight, eased));
+    setPose({ position, target, fov });
+    moveFrame = requestAnimationFrame(frame);
+  }
+  moveFrame = requestAnimationFrame(frame);
 }
 
 function lookFromWalk() {
@@ -364,6 +522,11 @@ function moveToSurface(hit) {
     }
   }
 
+  if (walkView) {
+    switchMode('walk', walkView);
+    return;
+  }
+
   const cut = splatReveal[0];
   if (mode === 'plan') {
     const current = copyPose();
@@ -375,14 +538,10 @@ function moveToSurface(hit) {
       setCut(cut);
     }
   }
-  if (walkView) {
-    flyTo(walkView, () => setMode('walk', walkView));
-  } else {
-    const offset = pose.position.clone().sub(hit);
-    const distance = Math.min(offset.length(), Math.max(.7, offset.length() * .48));
-    const point = hit.clone().add(offset.normalize().mulScalar(distance));
-    flyTo({ position: [point.x, point.y, point.z], target: [hit.x, hit.y, hit.z], fov: pose.fov });
-  }
+  const offset = pose.position.clone().sub(hit);
+  const distance = Math.min(offset.length(), Math.max(.7, offset.length() * .48));
+  const point = hit.clone().add(offset.normalize().mulScalar(distance));
+  flyTo({ position: [point.x, point.y, point.z], target: [hit.x, hit.y, hit.z], fov: pose.fov });
 }
 
 function stopTour() {
@@ -444,7 +603,7 @@ function tick(dt) {
     cutEdge[2] = (cutEdge[2] + dt * 1.35) % (2 * Math.PI);
     cutEdge[3] = (cutEdge[3] + dt * 0.83) % (2 * Math.PI);
   }
-  if (mode !== 'walk' || !collision || !pose) return;
+  if (modeFlight || mode !== 'walk' || !collision || !pose) return;
   const pressed = (...codes) => codes.some(code => keys.has(code) || [...movementButtons.values()].includes(code));
   const forward = Number(pressed('KeyW', 'ArrowUp')) - Number(pressed('KeyS', 'ArrowDown'));
   const side = Number(pressed('KeyD', 'ArrowRight')) - Number(pressed('KeyA', 'ArrowLeft'));
@@ -483,7 +642,7 @@ function setupInputs() {
   canvas.onpointerleave = clearSurfaceMarker;
   canvas.oncontextmenu = event => event.preventDefault();
   canvas.onpointerdown = event => {
-    if (!pose || !el('intro').hidden) return;
+    if (!pose || modeFlight || !el('intro').hidden) return;
     stopTour();
     clearSurfaceMarker();
     canvas.setPointerCapture(event.pointerId);
@@ -504,7 +663,7 @@ function setupInputs() {
     else drag = null;
   };
   canvas.onpointermove = event => {
-    if (!pose || !el('intro').hidden) return;
+    if (!pose || modeFlight || !el('intro').hidden) return;
     if (!touches.has(event.pointerId)) {
       if (!drag && !moveFrame && mode !== 'walk' && event.pointerType !== 'touch' && !pendingPick?.click) {
         pendingPick = { x: event.clientX, y: event.clientY, click: false };
@@ -548,7 +707,7 @@ function setupInputs() {
     touches.set(event.pointerId, [x, y]);
   };
   canvas.addEventListener('wheel', event => {
-    if (!pose || mode === 'walk') return;
+    if (!pose || modeFlight || mode === 'walk') return;
     event.preventDefault();
     clearSurfaceMarker();
     stopTour();
@@ -678,7 +837,7 @@ function finishIntro() {
 async function revealScene(logoReady, reduceMotion) {
   const overview = home.overview;
   setPose(overview);
-  const height = Number((home.height / 2).toFixed(2));
+  const height = home.introCut;
   el('height').value = height;
   const cutHeight = bounds.min.y + height;
   setCut(cutHeight);
@@ -756,29 +915,39 @@ async function start() {
   scene.addComponent('gsplat', { asset, unified: true });
   app.root.addChild(scene);
   bounds = getBounds(asset);
+  configureCrop();
   const c = bounds.min.clone().lerp(bounds.min, bounds.max, .5);
   const span = bounds.max.clone().sub(bounds.min);
   const size = Math.max(span.x, span.y, span.z, .1);
   cutEdge[1] = 14 / size;
   introWave.set([c.x, c.z, 2 / Math.max(Math.hypot(span.x, span.z), .1)]);
-  home = { center: c, span, size, height: Math.max(span.y, .1), overview: {
+  const height = Math.max(span.y, .1);
+  const presentation = project.presentation;
+  const explicitMax = presentation?.maxCutHeight > 0 ? presentation.maxCutHeight : null;
+  const maxCut = explicitMax ?? Math.ceil(height * 20) / 20 + .05;
+  const explicitOverview = Number.isFinite(presentation?.overviewCutHeight) ?
+    Math.min(maxCut, Math.max(0, presentation.overviewCutHeight)) : null;
+  home = { center: c, span, size, height, maxCut,
+    overviewCut: explicitOverview ?? Infinity,
+    introCut: explicitOverview ?? Number((height / 2).toFixed(2)),
+    overview: {
     position: [c.x + size * .58, c.y + size * .75, c.z + size * 1.07], target: [c.x, c.y, c.z], fov: 49
   }};
   camera.camera.nearClip = .025;
   camera.camera.farClip = Math.max(200, size * 15);
   el('height').min = 0;
-  el('height').max = Math.ceil(home.height * 20) / 20 + .05;
+  el('height').max = home.maxCut;
   updateSettings(project.settings ? await getJson(assetUrl(base, project.settings)) : project.views || {});
-  modeButtons.forEach(button => button.onclick = () => setMode(button.dataset.mode));
-  el('height').oninput = event => setCut(Number(event.target.value) >= Number(event.target.max) ?
+  modeButtons.forEach(button => button.onclick = () => switchMode(button.dataset.mode));
+  el('height').oninput = event => setCut(!explicitMax && Number(event.target.value) >= Number(event.target.max) ?
     Infinity : bounds.min.y + Number(event.target.value));
-  el('reset').onclick = () => setMode(mode);
+  el('reset').onclick = () => { if (!modeFlight) setMode(mode); };
   el('stops').onchange = event => {
-    if (!event.target.value) return;
+    if (modeFlight || !event.target.value) return;
     stopTour();
     goStop(Number(event.target.value));
   };
-  el('tour').onclick = playTour;
+  el('tour').onclick = () => { if (!modeFlight) playTour(); };
   el('image').onclick = () => canvas.toBlob(blob => {
     if (!blob) return;
     const url = URL.createObjectURL(blob);

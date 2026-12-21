@@ -1153,7 +1153,7 @@ function finishIntro() {
 }
 
 async function revealScene(logoReady, reduceMotion) {
-  const overview = home.overview;
+  const overview = modeView('overview');
   setPose(overview);
   const height = home.introCut;
   el('height').value = height;

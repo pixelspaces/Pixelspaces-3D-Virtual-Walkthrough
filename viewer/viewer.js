@@ -1164,7 +1164,9 @@ async function revealScene(logoReady, reduceMotion) {
   const origin = bounds.min.y - feather * .5;
   const destination = cutHeight + feather * 1.5;
   const overlay = el('intro');
-  const fadeStart = el('intro-gif').hidden ? .38 : .76;
+  const revealDuration = 3900;
+  const logoFadeEnd = 2700;
+  const logoFadeStart = logoFadeEnd * (el('intro-gif').hidden ? .38 : .76);
   const [x, y, z] = overview.target;
   const dx = overview.position[0] - x;
   const dz = overview.position[2] - z;
@@ -1183,7 +1185,7 @@ async function revealScene(logoReady, reduceMotion) {
       // A slow first frame should still show the intermediate particle phase.
       elapsed += Math.min(50, Math.max(0, now - previousTime));
       previousTime = now;
-      const progress = clamp(elapsed / 2700);
+      const progress = clamp(elapsed / revealDuration);
       const travel = ease(progress);
       splatReveal[1] = origin + (destination - origin) * ease(clamp(progress / .86));
       splatReveal[3] = progress;
@@ -1195,7 +1197,7 @@ async function revealScene(logoReady, reduceMotion) {
         target: overview.target,
         fov: overview.fov
       });
-      overlay.style.opacity = String(1 - ease(clamp((progress - fadeStart) / (1 - fadeStart))));
+      overlay.style.opacity = String(1 - ease(clamp((elapsed - logoFadeStart) / (logoFadeEnd - logoFadeStart))));
       if (progress < 1) requestAnimationFrame(frame);
       else resolve();
     }

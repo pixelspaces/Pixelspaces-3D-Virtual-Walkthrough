@@ -110,13 +110,17 @@ function graphics() {
   picker = new pc.Picker(app, 1, 1, true);
   app.setCanvasFillMode(pc.FILLMODE_NONE);
   app.setCanvasResolution(pc.RESOLUTION_AUTO);
+  const experience = el('experience');
   const resize = () => {
-    app.resizeCanvas(canvas.clientWidth, canvas.clientHeight);
+    const { clientWidth: width, clientHeight: height } = experience;
+    if (!width || !height) return;
+    app.resizeCanvas(width, height);
     viewRevision++;
     clearSurfaceMarker();
     if (pose && mode === 'plan') applyView();
   };
-  new ResizeObserver(resize).observe(canvas);
+  new ResizeObserver(resize).observe(experience);
+  document.addEventListener('fullscreenchange', () => requestAnimationFrame(resize));
   camera = new pc.Entity('Camera');
   camera.addComponent('camera', { fov: 55, clearColor: new pc.Color(28 / 255, 28 / 255, 28 / 255) });
   app.root.addChild(camera);

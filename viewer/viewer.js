@@ -7,6 +7,43 @@ const requestedProject = new URLSearchParams(location.search).get('project');
 const motionPreference = matchMedia('(prefers-reduced-motion: reduce)');
 const vector = xyz => new pc.Vec3(...xyz);
 const keys = new Set();
+const walkHelp = document.createElement('details');
+walkHelp.className = 'walk-help';
+walkHelp.open = true;
+walkHelp.hidden = true;
+walkHelp.innerHTML = `
+  <summary>Walk controls</summary>
+  <dl>
+    <div><dt>Move</dt><dd><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></dd></div>
+    <div><dt>Look around</dt><dd>Mouse after moving</dd></div>
+    <div><dt>Walk to a point</dt><dd>Click</dd></div>
+    <div><dt>Fly to a point</dt><dd>Double-click</dd></div>
+    <div><dt>Fast / slow</dt><dd><kbd>Shift</kbd><kbd>C</kbd></dd></div>
+    <div><dt>Reset view</dt><dd><kbd>R</kbd></dd></div>
+    <div><dt>Exit Walk</dt><dd><kbd>Esc</kbd></dd></div>
+  </dl>`;
+el('movement').after(walkHelp);
+
+const markerStyle = document.createElement('style');
+markerStyle.textContent = `
+  #surface-marker{margin:0;width:80px;height:80px;border:0;background:none;box-shadow:none}
+  #surface-marker::after{content:none}
+  #surface-marker svg{display:block;width:100%;height:100%;overflow:visible}
+  .walk-help{position:absolute;right:24px;bottom:110px;width:min(254px,calc(100vw - 48px));
+    padding:0 12px;color:#eee;background:var(--panel);border:1px solid var(--line);border-radius:8px;
+    font-size:12px}
+  .walk-help summary{cursor:pointer;padding:9px 0;font-weight:650;color:#c5ddff}
+  .walk-help dl{margin:0 0 9px}
+  .walk-help dl div{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0}
+  .walk-help dd{display:flex;gap:3px;margin:0;color:#d4d4d4}
+  .walk-help kbd{min-width:17px;padding:0 3px;text-align:center;border:1px solid #878787;border-radius:3px}
+  @media(pointer:coarse){.walk-help{display:none!important}}
+  @media(max-width:620px){.walk-help{right:12px;bottom:124px}}
+`;
+document.head.append(markerStyle);
+const surfaceMarker = el('surface-marker');
+surfaceMarker.innerHTML = '<svg viewBox="0 0 80 80"><path fill="none" stroke="#90baff" stroke-width="1.8" vector-effect="non-scaling-stroke" /></svg>';
+const ringPath = surfaceMarker.querySelector('path');
 const movementButtons = new Map();
 const status = message => {
   el('status').textContent = message || '';
@@ -17,6 +54,8 @@ let app, camera, scene, project, home, bounds, collision, savedPoses, mode, pose
 let yaw = 0, pitch = 0, drag, moveFrame, planZoom = 1;
 let picker, pendingPick, pickBusy = false, nextPickAt = 0;
 let modeFlight = false;
+let walkLook = false;
+let walkClickTimer;
 let viewRevision = 0, preparedRevision = -1, pickEpoch = 0;
 // PlayCanvas shares this array with the draw material. Keep the same reference.
 const splatReveal = new Float32Array([1e20, 0, 0, 1]);
@@ -328,7 +367,8 @@ function updateNavigationHint() {
   el('hint').textContent = {
     overview: 'Drag to orbit · click a surface to ' + action,
     plan: 'Drag to pan · click a surface to ' + action,
-    walk: 'Drag to look · use WASD, arrow keys or the on-screen controls'
+    walk: walkLook ? 'Move mouse to look · Esc to exit Walk' :
+      'WASD to move and look · Drag on touch · Esc to exit Walk'
   }[mode];
 }
 
@@ -356,6 +396,7 @@ function modeHeight(next) {
 
 function setMode(next, view) {
   if (next === 'walk' && !collision) return;
+  if (next !== 'walk') releaseWalkLook();
   stopTour();
   clearSurfaceMarker();
   modeFlight = false;
@@ -365,6 +406,7 @@ function setMode(next, view) {
   modeButtons.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
   el('cutaway').hidden = next === 'walk';
   el('movement').hidden = next !== 'walk';
+  walkHelp.hidden = next !== 'walk';
   el('height').disabled = false;
   updateNavigationHint();
   if (next === 'plan') planZoom = 1;
@@ -372,6 +414,7 @@ function setMode(next, view) {
   el('height').value = Number.isFinite(height) ? height : el('height').max;
   setCut(bounds.min.y + height);
   setPose(view || modeView(next));
+  if (next === 'walk') canvas.focus({ preventScroll: true });
 }
 
 function perspectiveFov(halfHeight, view) {
@@ -379,9 +422,10 @@ function perspectiveFov(halfHeight, view) {
   return 2 * Math.atan(halfHeight / distance) / DEG;
 }
 
-function switchMode(next, view) {
+function switchMode(next, view, duration = 1700) {
   if (next === 'walk' && !collision) return;
-  if (motionPreference.matches || (!modeFlight && mode === next)) {
+  if (next !== 'walk') releaseWalkLook();
+  if (motionPreference.matches || (!modeFlight && mode === next && !view)) {
     setMode(next, view);
     return;
   }
@@ -417,7 +461,7 @@ function switchMode(next, view) {
   cropView[3] = 1;
   el('height').disabled = true;
   function frame(now) {
-    const progress = clamp01((now - started) / 1700);
+    const progress = clamp01((now - started) / duration);
     if (progress === 1) {
       setMode(next, view);
       return;
@@ -446,6 +490,19 @@ function switchMode(next, view) {
     moveFrame = requestAnimationFrame(frame);
   }
   moveFrame = requestAnimationFrame(frame);
+}
+
+function releaseWalkLook() {
+  walkLook = false;
+  keys.clear();
+  movementButtons.clear();
+  if (document.pointerLockElement === canvas) document.exitPointerLock();
+}
+
+function turnWalk(dx, dy) {
+  yaw -= dx * pointerSpeed;
+  pitch = Math.max(-84, Math.min(84, pitch - dy * pointerSpeed));
+  lookFromWalk();
 }
 
 function lookFromWalk() {
@@ -504,7 +561,51 @@ function locateWalkStart(occupancy) {
 function clearSurfaceMarker() {
   pickEpoch++;
   pendingPick = null;
+  clearTimeout(walkClickTimer);
   el('surface-marker').hidden = true;
+}
+
+async function surfaceNormal(hit, x, y) {
+  const offset = 8;
+  const sample = (sx, sy) => sx < 0 || sx >= picker.width || sy < 0 || sy >= picker.height ?
+    null : picker.getWorldPointAsync(sx, sy);
+  const [left, right, top, bottom] = await Promise.all([
+    sample(x - offset, y), sample(x + offset, y), sample(x, y - offset), sample(x, y + offset)
+  ]);
+  const closest = (a, b) => !a ? b : !b || a.distance(hit) <= b.distance(hit) ? a : b;
+  const horizontal = closest(left, right);
+  const vertical = closest(top, bottom);
+  if (!horizontal || !vertical) return camera.forward.clone();
+  const depth = mode === 'plan' ? camera.camera.orthoHeight : camera.getPosition().distance(hit);
+  if (Math.max(horizontal.distance(hit), vertical.distance(hit)) > Math.max(.24, depth * .055)) {
+    return camera.forward.clone();
+  }
+  const normal = new pc.Vec3().cross(horizontal.clone().sub(hit), vertical.clone().sub(hit));
+  return normal.lengthSq() > 1e-10 ? normal.normalize() : camera.forward.clone();
+}
+
+function drawSurfaceRing(hit, normal) {
+  const center = camera.camera.worldToScreen(hit);
+  const depth = hit.clone().sub(camera.getPosition()).dot(camera.forward);
+  if (depth <= 0) return;
+  const radius = 34 * (mode === 'plan' ? camera.camera.orthoHeight : depth * Math.tan(pose.fov * DEG / 2)) /
+    Math.max(1, canvas.clientHeight);
+  const axis = Math.abs(normal.y) > .85 ? pc.Vec3.RIGHT : pc.Vec3.UP;
+  const tangent = new pc.Vec3().cross(axis, normal).normalize();
+  const bitangent = new pc.Vec3().cross(normal, tangent);
+  const point = new pc.Vec3();
+  const screen = new pc.Vec3();
+  const path = [];
+  for (let i = 0; i < 32; i++) {
+    const angle = i * Math.PI / 16;
+    point.copy(hit).addScaled(tangent, Math.cos(angle) * radius).addScaled(bitangent, Math.sin(angle) * radius);
+    camera.camera.worldToScreen(point, screen);
+    path.push((i === 0 ? 'M' : 'L') + (screen.x - center.x + 40).toFixed(2) + ',' +
+      (screen.y - center.y + 40).toFixed(2));
+  }
+  ringPath.setAttribute('d', path.join(' ') + ' Z');
+  surfaceMarker.style.transform = `translate(${center.x - 40}px, ${center.y - 40}px)`;
+  surfaceMarker.hidden = false;
 }
 
 async function updateSurfaceMarker() {
@@ -525,19 +626,20 @@ async function updateSurfaceMarker() {
       picker.prepare(camera.camera, app.scene, [app.scene.layers.getLayerByName('World')]);
       preparedRevision = revision;
     }
-    const hit = await picker.getWorldPointAsync(u * picker.width, v * picker.height);
+    const x = u * picker.width;
+    const y = v * picker.height;
+    const hit = await picker.getWorldPointAsync(x, y);
     if (revision !== viewRevision || epoch !== pickEpoch) return;
-    const marker = el('surface-marker');
     const valid = hit && [hit.x, hit.y, hit.z].every(Number.isFinite) && hit.y <= splatReveal[0] + .025;
-    marker.hidden = !valid;
+    if (!valid || request.click) surfaceMarker.hidden = true;
     if (!valid) return;
     if (request.click) {
-      moveToSurface(hit);
-      marker.hidden = true;
+      moveToSurface(hit, request.fly);
       return;
     }
-    const screen = camera.camera.worldToScreen(hit);
-    marker.style.transform = `translate(${screen.x}px, ${screen.y}px)`;
+    const normal = await surfaceNormal(hit, x, y);
+    if (revision !== viewRevision || epoch !== pickEpoch) return;
+    drawSurfaceRing(hit, normal);
   } catch (error) {
     if (epoch === pickEpoch) el('surface-marker').hidden = true;
     console.warn('Could not pick a splat surface.', error);
@@ -546,7 +648,7 @@ async function updateSurfaceMarker() {
   }
 }
 
-function moveToSurface(hit) {
+function moveToSurface(hit, fly = false) {
   let walkView;
   if (collision) {
     const floor = collision.start.position[1] - walkEye - .035;
@@ -580,7 +682,7 @@ function moveToSurface(hit) {
   }
 
   if (walkView) {
-    switchMode('walk', walkView);
+    switchMode('walk', walkView, fly ? 950 : undefined);
     return;
   }
 
@@ -665,7 +767,8 @@ function tick(dt) {
   const forward = Number(pressed('KeyW', 'ArrowUp')) - Number(pressed('KeyS', 'ArrowDown'));
   const side = Number(pressed('KeyD', 'ArrowRight')) - Number(pressed('KeyA', 'ArrowLeft'));
   if (!(forward || side)) return;
-  const rate = Math.min(dt, .035) * 2.15 / Math.hypot(forward, side);
+  const speed = pressed('KeyC') ? 1.05 : pressed('ShiftLeft', 'ShiftRight') ? 3.45 : 2.15;
+  const rate = Math.min(dt, .035) * speed / Math.hypot(forward, side);
   const sin = Math.sin(yaw * DEG), cos = Math.cos(yaw * DEG);
   const dx = rate * (forward * sin - side * cos);
   const dz = rate * (forward * cos + side * sin);
@@ -677,16 +780,77 @@ function tick(dt) {
   lookFromWalk();
 }
 
+function queueWalkPick(x, y, fly) {
+  clearTimeout(walkClickTimer);
+  const request = { x, y, click: true, fly };
+  if (fly) pendingPick = request;
+  else walkClickTimer = setTimeout(() => { pendingPick = request; }, 260);
+}
+
+function walkKey(event) {
+  return /^[wasdrc]$/i.test(event.key) ? 'Key' + event.key.toUpperCase() : event.code;
+}
+
 function setupInputs() {
   document.addEventListener('keydown', event => {
-    if (mode !== 'walk' || el('project-dialog').open || event.target.matches('input,select,textarea')) return;
-    if (!/^(Arrow(Up|Right|Left|Down)|Key[WASD])$/.test(event.code)) return;
-    keys.add(event.code);
+    if (mode !== 'walk' || el('project-dialog').open) return;
+    const code = walkKey(event);
+    if (code === 'Escape' || event.key === 'Escape') {
+      event.preventDefault();
+      switchMode('overview');
+      return;
+    }
+    if (modeFlight || event.target.matches?.('input,select,textarea,[contenteditable]') ||
+        event.altKey || event.ctrlKey || event.metaKey) return;
+    if (code === 'KeyR') {
+      if (!event.repeat) setMode('walk');
+      return;
+    }
+    if (code === 'KeyC' || /^Shift(Left|Right)$/.test(code)) {
+      keys.add(code);
+      return;
+    }
+    if (!/^(Arrow(Up|Right|Left|Down)|Key[WASD])$/.test(code)) return;
+    keys.add(code);
     event.preventDefault();
+    if (!walkLook && /^Key[WASD]$/.test(code)) {
+      walkLook = true;
+      clearSurfaceMarker();
+      updateNavigationHint();
+      try {
+        const lock = canvas.requestPointerLock?.();
+        lock?.catch(() => {}); // Free mouse-look inside the canvas also works in restricted embeds.
+      } catch {
+        // Some embedded browsers deny pointer capture synchronously.
+      }
+    }
   });
-  document.addEventListener('keyup', event => keys.delete(event.code));
+  document.addEventListener('pointerlockchange', () => {
+    if (document.pointerLockElement === canvas) {
+      if (!walkLook || mode !== 'walk') document.exitPointerLock();
+    } else if (walkLook && mode === 'walk') {
+      switchMode('overview');
+    }
+  });
+  document.addEventListener('mousemove', event => {
+    if (mode === 'walk' && !modeFlight && document.pointerLockElement === canvas) {
+      turnWalk(event.movementX, event.movementY);
+    }
+  });
+  canvas.addEventListener('click', event => {
+    if (event.button !== 0 || mode !== 'walk' || modeFlight || document.pointerLockElement !== canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    queueWalkPick(rect.left + rect.width / 2, rect.top + rect.height / 2, event.detail > 1);
+  });
+  document.addEventListener('keyup', event => keys.delete(walkKey(event)));
+  canvas.addEventListener('dblclick', event => {
+    if (mode === 'walk' && !modeFlight && document.pointerLockElement !== canvas) {
+      queueWalkPick(event.clientX, event.clientY, true);
+    }
+  });
   window.addEventListener('blur', () => {
-    keys.clear(); movementButtons.clear(); drag = null; touches.clear(); clearSurfaceMarker();
+    releaseWalkLook(); drag = null; touches.clear(); clearSurfaceMarker();
+    if (mode) updateNavigationHint();
   });
   for (const button of document.querySelectorAll('[data-move]')) {
     button.onpointerdown = event => {
@@ -699,7 +863,7 @@ function setupInputs() {
   canvas.onpointerleave = clearSurfaceMarker;
   canvas.oncontextmenu = event => event.preventDefault();
   canvas.onpointerdown = event => {
-    if (!pose || modeFlight || !el('intro').hidden) return;
+    if (!pose || modeFlight || !el('intro').hidden || document.pointerLockElement === canvas) return;
     stopTour();
     clearSurfaceMarker();
     canvas.setPointerCapture(event.pointerId);
@@ -709,9 +873,10 @@ function setupInputs() {
       origin: [event.clientX, event.clientY], moved: touches.size > 1 };
   };
   canvas.onpointerup = event => {
-    if (mode !== 'walk' && drag?.id === event.pointerId && drag.click && !drag.moved &&
+    if (!modeFlight && (mode !== 'walk' || event.pointerType !== 'touch') && drag?.id === event.pointerId && drag.click && !drag.moved &&
         Math.hypot(event.clientX - drag.origin[0], event.clientY - drag.origin[1]) <= 5) {
-      pendingPick = { x: event.clientX, y: event.clientY, click: true };
+      if (mode === 'walk') queueWalkPick(event.clientX, event.clientY, false);
+      else pendingPick = { x: event.clientX, y: event.clientY, click: true };
     }
   };
   canvas.onlostpointercapture = event => {
@@ -720,9 +885,13 @@ function setupInputs() {
     else drag = null;
   };
   canvas.onpointermove = event => {
-    if (!pose || modeFlight || !el('intro').hidden) return;
+    if (!pose || modeFlight || !el('intro').hidden || document.pointerLockElement === canvas) return;
+    if (mode === 'walk' && walkLook && event.pointerType === 'mouse') {
+      turnWalk(event.movementX, event.movementY);
+      return;
+    }
     if (!touches.has(event.pointerId)) {
-      if (!drag && !moveFrame && mode !== 'walk' && event.pointerType !== 'touch' && !pendingPick?.click) {
+      if (!drag && !moveFrame && event.pointerType !== 'touch' && !pendingPick?.click) {
         pendingPick = { x: event.clientX, y: event.clientY, click: false };
       }
       return;
@@ -739,9 +908,7 @@ function setupInputs() {
       drag.moved = true;
       const dx = x - last[0], dy = y - last[1];
       if (mode === 'walk') {
-        yaw -= dx * pointerSpeed;
-        pitch = Math.max(-84, Math.min(84, pitch - dy * pointerSpeed));
-        lookFromWalk();
+        turnWalk(dx, dy);
       } else if (drag.pan) {
         const scale = 2 * (mode === 'plan' ? camera.camera.orthoHeight :
           pose.position.distance(pose.target) * Math.tan(pose.fov * DEG / 2)) / canvas.clientHeight;

@@ -104,7 +104,7 @@ function graphics() {
                                   inout vec4 rotation, inout vec3 scale) {
       if (cropView.x > 0.0 && cropView.z < 1.0 && max(scale.x, max(scale.y, scale.z)) > .08) {
         float edge = footprintDistance(modifiedCenter.xz);
-        float radius = max(.08, edge * .48);
+        float radius = max(.2, edge * .9 + .18);
         scale = mix(min(scale, vec3(radius)), scale, smoothstep(0.1, 0.98, cropView.z));
       }
       if (splatReveal.z > 0.0) {
@@ -187,7 +187,7 @@ function configureCrop() {
     cropPlanes.set([nx, nz, -nx * x - nz * z], i * 3);
   }
   cropView[0] = points.length;
-  cropView[1] = bounds.min.y - .24;
+  cropView[1] = bounds.min.y - 1.6;
 }
 
 function applyCut(worldHeight) {

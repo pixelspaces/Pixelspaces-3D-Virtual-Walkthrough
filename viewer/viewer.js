@@ -87,6 +87,44 @@ let walkLook = false;
 let walkClickTimer;
 let airborne = false, jumpVelocity = 0;
 let viewRevision = 0, preparedRevision = -1, pickEpoch = 0;
+let resizeView, renderQuality;
+
+// Adjust image resolution to the device, keeping the original splat data intact.
+function createRenderQuality(coarse) {
+  return {
+    scale: 1, elapsed: 0, frames: 0, fastWindows: 0,
+    ratio(width, height, dpr) {
+      const cap = coarse ? 1.3 : 1.6;
+      const pixelBudget = coarse ? 1500000 : 4000000;
+      return Math.min(dpr || 1, cap, Math.sqrt(pixelBudget / Math.max(1, width * height))) * this.scale;
+    },
+    reset() { this.elapsed = this.frames = this.fastWindows = 0; },
+    sample(dt, active) {
+      if (!active || !Number.isFinite(dt) || dt <= 0 || dt > .25) {
+        this.reset();
+        return false;
+      }
+      this.elapsed += dt;
+      this.frames++;
+      if (this.elapsed < 1) return false;
+      const fps = this.frames / this.elapsed;
+      this.elapsed = this.frames = 0;
+      let next = this.scale;
+      if (fps < 50) {
+        next = Math.max(.65, this.scale * .88);
+        this.fastWindows = 0;
+      } else if (fps >= 57) {
+        if (++this.fastWindows >= 3) {
+          next = Math.min(1, this.scale * 1.07);
+          this.fastWindows = 0;
+        }
+      } else this.fastWindows = 0;
+      if (Math.abs(next - this.scale) < .001) return false;
+      this.scale = next;
+      return true;
+    }
+  };
+}
 // PlayCanvas shares this array with the draw material. Keep the same reference.
 const splatReveal = new Float32Array([1e20, 0, 0, 1]);
 const cutEdge = new Float32Array(4);
@@ -134,17 +172,18 @@ function assetUrl(base, filename) {
 
 function graphics() {
   app = new pc.Application(canvas, {
-    graphicsDeviceOptions: { antialias: false, alpha: false, preserveDrawingBuffer: true }
+    graphicsDeviceOptions: { antialias: false, alpha: false, preserveDrawingBuffer: false }
   });
-  app.graphicsDevice.maxPixelRatio = Math.min(devicePixelRatio || 1, 1.6);
+  renderQuality = createRenderQuality(matchMedia('(pointer: coarse)').matches);
   app.scene.gsplat.enableIds = true;
   picker = new pc.Picker(app, 1, 1, true);
   app.setCanvasFillMode(pc.FILLMODE_NONE);
   app.setCanvasResolution(pc.RESOLUTION_AUTO);
   const experience = el('experience');
-  const resize = () => {
+  const resize = resizeView = () => {
     const { clientWidth: width, clientHeight: height } = experience;
     if (!width || !height) return;
+    app.graphicsDevice.maxPixelRatio = renderQuality.ratio(width, height, devicePixelRatio);
     app.resizeCanvas(width, height);
     viewRevision++;
     clearSurfaceMarker();
@@ -265,12 +304,19 @@ function graphics() {
       }
     }
     void modifySplatColor(vec3 worldCenter, inout vec4 color) {
+      // A fully revealed Walk scene needs no cut, crop, edge or floor correction.
+      if (cropView.z >= 1.0 && cropView.w == 0.0 && splatReveal.z == 0.0) {
+        if (eveningView.x > 0.0) {
+          color.rgb = mix(color.rgb, eveningColour(worldCenter, color.rgb), eveningView.x);
+        }
+        return;
+      }
       float belowCut = splatReveal.x - worldCenter.y;
       float outside = 0.0;
       if (cropView.x > 0.0 && cropView.z < 1.0) {
         outside = max(-footprintDistance(worldCenter.xz), cropView.y - worldCenter.y);
       }
-      float distance = edgeDistance(worldCenter);
+      float distance = cutEdge.x > 0.0 ? edgeDistance(worldCenter) : 2.0;
       bool restoring = cropView.w > 0.0 && (outside > 0.0 || belowCut < 0.0);
       if (restoring) {
         float progress = restoreProgress(worldCenter, outside, -belowCut);
@@ -896,6 +942,7 @@ function playTour() {
 }
 
 function tick(dt) {
+  if (renderQuality.sample(dt, !document.hidden && pose && el('intro').hidden && !modeFlight)) resizeView();
   const showEvening = mode === 'walk' && eveningEnabled;
   const eveningTarget = showEvening ? 1 : 0;
   eveningView[0] = motionPreference.matches ? eveningTarget :
@@ -1408,7 +1455,8 @@ async function start() {
     goStop(Number(event.target.value));
   };
   el('tour').onclick = () => { if (!modeFlight) playTour(); };
-  el('image').onclick = () => canvas.toBlob(blob => {
+  // Capture immediately after drawing so the normal framebuffer need not be preserved.
+  el('image').onclick = () => app.once('postrender', () => canvas.toBlob(blob => {
     if (!blob) return;
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -1416,7 +1464,7 @@ async function start() {
     link.download = slug + '.png';
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
-  });
+  }));
   el('fullscreen').onclick = async () => {
     try {
       if (document.fullscreenElement) await document.exitFullscreen();

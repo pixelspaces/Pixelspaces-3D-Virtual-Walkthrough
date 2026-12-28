@@ -24,9 +24,38 @@ walkHelp.innerHTML = `
     <div><dt>Release cursor</dt><dd><kbd>Esc</kbd></dd></div>
   </dl>`;
 el('movement').after(walkHelp);
+const movement = el('movement');
+movement.innerHTML = '<div id="walk-joystick" role="group" tabindex="0" aria-label="Walk joystick" aria-describedby="joystick-help"><span class="joystick-thumb" aria-hidden="true"></span></div><span id="joystick-help" class="visually-hidden">Drag to move. Drag farther to walk faster. Drag the scene with your other finger to look around. Arrow keys also move.</span>';
+const joystick = el('walk-joystick');
+const joystickThumb = joystick.querySelector('.joystick-thumb');
+const joystickInput = { x: 0, y: 0, pointer: null };
+function resetJoystick() {
+  const pointer = joystickInput.pointer;
+  joystickInput.x = joystickInput.y = 0;
+  joystickInput.pointer = null;
+  joystickThumb.style.transform = '';
+  joystick.classList.remove('is-dragging');
+  if (pointer !== null && joystick.hasPointerCapture(pointer)) joystick.releasePointerCapture(pointer);
+}
 
 const markerStyle = document.createElement('style');
 markerStyle.textContent = `
+  #movement{padding:0;border:0;border-radius:50%;background:none;
+    left:max(22px,env(safe-area-inset-left));bottom:max(138px,calc(env(safe-area-inset-bottom) + 110px))}
+  #walk-joystick{position:relative;width:120px;height:120px;touch-action:none;user-select:none;
+    -webkit-user-select:none;-webkit-tap-highlight-color:transparent;cursor:grab;border-radius:50%;
+    border:1px solid #92929280;background:radial-gradient(circle,#383838b3,#202020e6);
+    box-shadow:inset 0 0 0 12px #ffffff06}
+  #walk-joystick:focus-visible{outline:2px solid #90baff;outline-offset:4px}
+  #walk-joystick.is-dragging{cursor:grabbing;border-color:#90baff}
+  .joystick-thumb{position:absolute;left:calc(50% - 23px);top:calc(50% - 23px);
+    width:46px;height:46px;border-radius:50%;pointer-events:none;border:1px solid #b3b3b38c;
+    background:radial-gradient(circle at 38% 30%,#777,#434343);box-shadow:0 3px 10px #0006}
+  #walk-joystick.is-dragging .joystick-thumb{border-color:#90baff;background:#45668d}
+  .visually-hidden{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;
+    clip-path:inset(50%);white-space:nowrap}
+  @media(max-width:620px){#movement{left:max(16px,env(safe-area-inset-left));bottom:max(132px,calc(env(safe-area-inset-bottom) + 116px))}}
+  @media(max-height:420px) and (pointer:coarse){#movement{bottom:max(22px,env(safe-area-inset-bottom))}}
   #surface-marker{margin:0;width:80px;height:80px;border:0;background:none;box-shadow:none}
   #surface-marker::after{content:none}
   #surface-marker svg{display:block;width:100%;height:100%;overflow:visible}
@@ -45,7 +74,6 @@ document.head.append(markerStyle);
 const surfaceMarker = el('surface-marker');
 surfaceMarker.innerHTML = '<svg viewBox="0 0 80 80"><path fill="none" stroke="#90baff" stroke-width="1.8" vector-effect="non-scaling-stroke" /></svg>';
 const ringPath = surfaceMarker.querySelector('path');
-const movementButtons = new Map();
 const status = message => {
   el('status').textContent = message || '';
   el('status').hidden = !message;
@@ -419,7 +447,8 @@ function updateNavigationHint() {
   el('hint').textContent = {
     overview: 'Drag to orbit · click a surface to ' + action,
     plan: 'Drag to pan · click a surface to ' + action,
-    walk: walkLook ? 'Move mouse to look · Space to jump · Esc releases cursor' :
+    walk: matchMedia('(pointer: coarse)').matches ? 'Left joystick to move · drag the scene to look' :
+      walkLook ? 'Move mouse to look · Space to jump · Esc releases cursor' :
       'WASD to move and look · Space to jump · Drag on touch'
   }[mode];
 }
@@ -453,6 +482,7 @@ function setMode(next, view) {
   clearSurfaceMarker();
   modeFlight = false;
   mode = next;
+  resetJoystick();
   const eveningButton = el('evening');
   if (eveningButton) eveningButton.hidden = next !== 'walk';
   airborne = false;
@@ -551,7 +581,7 @@ function switchMode(next, view, duration = 1700) {
 function releaseWalkLook() {
   walkLook = false;
   keys.clear();
-  movementButtons.clear();
+  resetJoystick();
   if (document.pointerLockElement === canvas) document.exitPointerLock();
 }
 
@@ -872,16 +902,16 @@ function tick(dt) {
     cutEdge[3] = (cutEdge[3] + dt * 0.83) % (2 * Math.PI);
   }
   if (modeFlight || mode !== 'walk' || !collision || !pose) return;
-  const pressed = (...codes) => codes.some(code => keys.has(code) || [...movementButtons.values()].includes(code));
-  const forward = Number(pressed('KeyW', 'ArrowUp')) - Number(pressed('KeyS', 'ArrowDown'));
-  const side = Number(pressed('KeyD', 'ArrowRight')) - Number(pressed('KeyA', 'ArrowLeft'));
+  const pressed = (...codes) => codes.some(code => keys.has(code));
+  const forward = Number(pressed('KeyW', 'ArrowUp')) - Number(pressed('KeyS', 'ArrowDown')) - joystickInput.y;
+  const side = Number(pressed('KeyD', 'ArrowRight')) - Number(pressed('KeyA', 'ArrowLeft')) + joystickInput.x;
   if (!forward && !side && !airborne) return;
   const stepTime = Math.min(dt, .035);
   const p = pose.position;
   const occupancy = collision.occupancy;
   if (forward || side) {
     const speed = pressed('KeyC') ? 1.05 : pressed('ShiftLeft', 'ShiftRight') ? 3.45 : 2.15;
-    const rate = stepTime * speed / Math.hypot(forward, side);
+    const rate = stepTime * speed / Math.max(1, Math.hypot(forward, side));
     const sin = Math.sin(yaw * DEG), cos = Math.cos(yaw * DEG);
     const dx = rate * (forward * sin - side * cos);
     const dz = rate * (forward * cos + side * sin);
@@ -994,13 +1024,45 @@ function setupInputs() {
     releaseWalkLook(); drag = null; touches.clear(); clearSurfaceMarker();
     if (mode) updateNavigationHint();
   });
-  for (const button of document.querySelectorAll('[data-move]')) {
-    button.onpointerdown = event => {
-      button.setPointerCapture(event.pointerId);
-      movementButtons.set(event.pointerId, button.dataset.move);
-    };
-    button.onlostpointercapture = event => movementButtons.delete(event.pointerId);
-  }
+  const updateJoystick = event => {
+    const rect = joystick.getBoundingClientRect();
+    const radius = (rect.width - joystickThumb.offsetWidth) / 2 - 4;
+    const x = (event.clientX - rect.left - rect.width / 2) / radius;
+    const y = (event.clientY - rect.top - rect.height / 2) / radius;
+    const distance = Math.hypot(x, y);
+    const magnitude = Math.max(0, (Math.min(1, distance) - .12) / .88);
+    const divisor = Math.max(distance, .001);
+    joystickInput.x = x / divisor * magnitude;
+    joystickInput.y = y / divisor * magnitude;
+    const travel = radius / Math.max(1, distance);
+    joystickThumb.style.transform = 'translate(' + x * travel + 'px,' + y * travel + 'px)';
+  };
+  joystick.onpointerdown = event => {
+    if (event.button !== 0 || mode !== 'walk' || modeFlight || joystickInput.pointer !== null) return;
+    event.preventDefault();
+    stopTour();
+    clearTimeout(walkClickTimer);
+    clearSurfaceMarker();
+    joystickInput.pointer = event.pointerId;
+    joystick.setPointerCapture(event.pointerId);
+    joystick.classList.add('is-dragging');
+    canvas.focus({ preventScroll: true });
+    updateJoystick(event);
+  };
+  joystick.onpointermove = event => {
+    if (event.pointerId !== joystickInput.pointer) return;
+    event.preventDefault();
+    updateJoystick(event);
+  };
+  const endJoystick = event => {
+    if (event.pointerId === joystickInput.pointer) resetJoystick();
+  };
+  joystick.onpointerup = endJoystick;
+  joystick.onpointercancel = endJoystick;
+  joystick.onlostpointercapture = endJoystick;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) releaseWalkLook();
+  });
   const touches = new Map();
   canvas.onpointerleave = clearSurfaceMarker;
   canvas.oncontextmenu = event => event.preventDefault();

@@ -469,6 +469,11 @@ function modeView(next) {
   return savedPoses?.initial || home.overview;
 }
 
+function entryView(next, view) {
+  const result = view || modeView(next);
+  return next === 'walk' && matchMedia('(pointer: coarse)').matches ? { ...result, fov: 95 } : result;
+}
+
 function modeHeight(next) {
   if (next === 'walk') return Infinity;
   if (next === 'plan') return Math.min(home.maxCut, home.height * .75, 1.35);
@@ -499,7 +504,7 @@ function setMode(next, view) {
   const height = modeHeight(next);
   el('height').value = Number.isFinite(height) ? height : el('height').max;
   setCut(bounds.min.y + height);
-  setPose(view || modeView(next));
+  setPose(entryView(next, view));
   if (next === 'walk') canvas.focus({ preventScroll: true });
 }
 
@@ -518,7 +523,7 @@ function switchMode(next, view, duration = 1700) {
   stopTour();
   clearSurfaceMarker();
   const from = copyPose();
-  const to = { ...(view || modeView(next)) };
+  const to = { ...entryView(next, view) };
   if (mode === 'plan' && !modeFlight) from.fov = perspectiveFov(planHalfHeight(planZoom), from);
   if (next === 'plan') to.fov = perspectiveFov(planHalfHeight(1), to);
   const oldHeight = splatReveal[0] < 1e19 ? splatReveal[0] - bounds.min.y : modeHeight(next);

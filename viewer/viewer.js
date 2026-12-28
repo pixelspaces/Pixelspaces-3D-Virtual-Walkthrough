@@ -25,7 +25,7 @@ walkHelp.innerHTML = `
   </dl>`;
 el('movement').after(walkHelp);
 const movement = el('movement');
-movement.innerHTML = '<div id="walk-joystick" role="group" tabindex="0" aria-label="Walk joystick" aria-describedby="joystick-help"><span class="joystick-thumb" aria-hidden="true"></span></div><span id="joystick-help" class="visually-hidden">Drag to move. Drag farther to walk faster. Drag the scene with your other finger to look around. Arrow keys also move.</span>';
+movement.innerHTML = '<div id="walk-joystick" role="group" tabindex="0" aria-label="Walk joystick" aria-describedby="joystick-help"><span class="joystick-thumb" aria-hidden="true"></span></div><span id="joystick-help" class="visually-hidden">Drag to move. Drag farther to walk faster. Drag the scene with your other finger to look around. Pinch the scene with two fingers to change the field of view. Arrow keys also move.</span>';
 const joystick = el('walk-joystick');
 const joystickThumb = joystick.querySelector('.joystick-thumb');
 const joystickInput = { x: 0, y: 0, pointer: null };
@@ -447,7 +447,7 @@ function updateNavigationHint() {
   el('hint').textContent = {
     overview: 'Drag to orbit · click a surface to ' + action,
     plan: 'Drag to pan · click a surface to ' + action,
-    walk: matchMedia('(pointer: coarse)').matches ? 'Left joystick to move · drag the scene to look' :
+    walk: matchMedia('(pointer: coarse)').matches ? 'Joystick to move · drag to look · pinch to zoom' :
       walkLook ? 'Move mouse to look · Space to jump · Esc releases cursor' :
       'WASD to move and look · Space to jump · Drag on touch'
   }[mode];
@@ -1088,6 +1088,7 @@ function setupInputs() {
     if (touches.size === 1) drag = { id: [...touches.keys()][0], pan: mode === 'plan', moved: true };
     else drag = null;
   };
+  canvas.onpointercancel = canvas.onlostpointercapture;
   canvas.onpointermove = event => {
     if (!pose || modeFlight || !el('intro').hidden || document.pointerLockElement === canvas) return;
     if (mode === 'walk' && walkLook && event.pointerType === 'mouse') {
@@ -1102,12 +1103,12 @@ function setupInputs() {
     }
     const last = touches.get(event.pointerId);
     const x = event.clientX, y = event.clientY;
-    if (touches.size === 2 && mode !== 'walk') {
+    if (touches.size === 2) {
       const other = [...touches.entries()].find(([id]) => id !== event.pointerId)[1];
       const oldDistance = Math.hypot(last[0] - other[0], last[1] - other[1]);
       const distance = Math.hypot(x - other[0], y - other[1]);
       if (oldDistance > 0 && distance > 0) zoom(oldDistance / distance);
-    } else if (drag?.id === event.pointerId) {
+    } else if (touches.size === 1 && drag?.id === event.pointerId) {
       if (!drag.moved && Math.hypot(x - drag.origin[0], y - drag.origin[1]) <= 5) return;
       drag.moved = true;
       const dx = x - last[0], dy = y - last[1];
@@ -1144,6 +1145,13 @@ function setupInputs() {
 }
 
 function zoom(factor) {
+  if (mode === 'walk') {
+    // Scale focal length for a natural pinch while keeping the eye position fixed.
+    pose.fov = Math.max(35, Math.min(95,
+      2 * Math.atan(Math.tan(pose.fov * DEG / 2) * factor) / DEG));
+    applyView();
+    return;
+  }
   if (mode === 'plan') {
     planZoom = Math.max(.12, Math.min(3, planZoom * factor));
     applyView();

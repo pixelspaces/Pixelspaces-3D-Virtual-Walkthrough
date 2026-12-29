@@ -148,7 +148,7 @@ const pointerSpeed = 0.22;
 const DEG = Math.PI / 180;
 
 async function getJson(url) {
-  const response = await fetch(url);
+  const response = await fetch(url, { cache: 'no-store' });
   if (!response.ok) throw new Error('Could not open ' + url);
   return response.json();
 }

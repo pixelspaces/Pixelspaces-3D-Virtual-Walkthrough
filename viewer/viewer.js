@@ -131,6 +131,8 @@ const cutEdge = new Float32Array(4);
 const introWave = new Float32Array(3);
 // Inward-facing planes in the XZ footprint. Each row is [normalX, normalZ, offset].
 const cropPlanes = new Float32Array(8 * 3);
+const planHideBoxes = new Float32Array(4 * 4);
+const planHideView = new Float32Array(2); // Box count and Plan-only visibility weight.
 const interiorEye = new Float32Array(4); // Reference eye XYZ and floor colour reference height.
 const eveningView = new Float32Array(4);
 const eveningLights = new Float32Array(8);
@@ -138,8 +140,7 @@ let eveningEnabled = false;
 const cropView = new Float32Array(4); // Edge count, bottom, Walk reveal, transition active.
 const smooth = t => t * t * (3 - 2 * t);
 const clamp01 = t => Math.max(0, Math.min(1, t));
-const walkEye = 1.55;
-const walkFoot = walkEye + .035;
+let walkEye = 1.55, walkFoot = walkEye + .035, walkHead = .12;
 const jumpHeight = .8;
 const jumpGravity = 12;
 const bodyOffsets = [[0, 0], [.20, 0], [-.20, 0], [0, .20], [0, -.20]];
@@ -204,6 +205,8 @@ function graphics() {
     // Ground-plane centre and inverse distance to the footprint's corner.
     uniform vec3 introWave;
     uniform vec3 cropPlanes[8];
+    uniform vec4 planHideBoxes[4];
+    uniform vec2 planHideView;
     uniform vec4 cropView;
     uniform vec4 interiorEye;
     uniform vec4 eveningView; // Blend, exterior reference eye XYZ.
@@ -304,6 +307,18 @@ function graphics() {
       }
     }
     void modifySplatColor(vec3 worldCenter, inout vec4 color) {
+      if (planHideView.y > 0.0) {
+        for (int i = 0; i < 4; i++) {
+          if (float(i) >= planHideView.x) break;
+          vec4 box = planHideBoxes[i];
+          if (worldCenter.x >= box.x && worldCenter.z >= box.y &&
+              worldCenter.x <= box.z && worldCenter.z <= box.w) {
+            color.a *= 1.0 - planHideView.y;
+            if (planHideView.y >= 1.0) return;
+            break;
+          }
+        }
+      }
       // A fully revealed Walk scene needs no cut, crop, edge or floor correction.
       if (cropView.z >= 1.0 && cropView.w == 0.0 && splatReveal.z == 0.0) {
         if (eveningView.x > 0.0) {
@@ -375,6 +390,8 @@ function graphics() {
   material.setParameter('cutEdge', cutEdge);
   material.setParameter('introWave', introWave);
   material.setParameter('cropPlanes[0]', cropPlanes);
+  material.setParameter('planHideBoxes[0]', planHideBoxes);
+  material.setParameter('planHideView', planHideView);
   material.setParameter('cropView', cropView);
   material.setParameter('interiorEye', interiorEye);
   material.setParameter('eveningView', eveningView);
@@ -387,6 +404,12 @@ function graphics() {
 }
 
 function configureCrop() {
+  const hidden = project.presentation?.planHideBoxes;
+  if (Array.isArray(hidden) && hidden.length <= 4 && hidden.every(box =>
+      Array.isArray(box) && box.length === 4 && box.every(Number.isFinite) && box[0] < box[2] && box[1] < box[3])) {
+    planHideView[0] = hidden.length;
+    hidden.forEach((box, i) => planHideBoxes.set(box, i * 4));
+  }
   const points = project.presentation?.footprint;
   if (!Array.isArray(points) || points.length < 3 || points.length > 8 ||
       !points.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) return;
@@ -538,6 +561,7 @@ function setMode(next, view) {
   if (eveningButton) eveningButton.hidden = next !== 'walk';
   airborne = false;
   jumpVelocity = 0;
+  planHideView[1] = next === 'plan' ? 1 : 0;
   cropView[2] = next === 'walk' ? 1 : 0;
   cropView[3] = 0;
   modeButtons.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === mode)));
@@ -577,6 +601,8 @@ function switchMode(next, view, duration = 1700) {
   const fallback = home.maxCut;
   const fromHeight = Number.isFinite(oldHeight) ? oldHeight : fallback;
   const toHeight = Number.isFinite(newHeight) ? newHeight : fallback;
+  const fromPlanHide = planHideView[1];
+  const toPlanHide = next === 'plan' ? 1 : 0;
   const fromWalk = cropView[2];
   const toWalk = next === 'walk' ? 1 : 0;
   const angles = v => {
@@ -621,6 +647,7 @@ function switchMode(next, view, duration = 1700) {
       target = position.map((value, i) => value + direction[i]);
       fov = mix(from.fov, to.fov || 55, eased);
     }
+    planHideView[1] = mix(fromPlanHide, toPlanHide, eased);
     cropView[2] = mix(fromWalk, toWalk, smooth(clamp01((progress - .17) / .77)));
     applyCut(bounds.min.y + mix(fromHeight, toHeight, eased));
     setPose({ position, target, fov });
@@ -679,7 +706,7 @@ function walkBodyClear(occupancy, x, eye, z) {
   const size = occupancy.voxelSize;
   const bottom = eye - walkFoot + Math.max(.10, size * 1.2);
   const point = new pc.Vec3();
-  for (let y = bottom; y <= eye + .12; y += Math.max(size * .9, .035)) {
+  for (let y = bottom; y <= eye + walkHead; y += Math.max(size * .9, .035)) {
     for (const [dx, dz] of bodyOffsets) {
       if (occupancy.isSolid(point.set(x + dx, y, z + dz))) return false;
     }
@@ -1391,6 +1418,11 @@ async function start() {
   if (!/^[a-z0-9][a-z0-9-]{0,100}$/.test(slug)) throw new Error('Invalid project link.');
   const base = './projects/' + slug + '/';
   project = await getJson(base + 'project.json');
+  const eyeHeight = project.presentation?.walkEyeHeight;
+  walkEye = Number.isFinite(eyeHeight) && eyeHeight >= .7 && eyeHeight <= 2.5 ? eyeHeight : 1.55;
+  walkFoot = walkEye + .035;
+  // Keep the collision headroom when a project's viewing eye is lower.
+  walkHead = Math.max(.12, 1.67 - walkEye);
   const contentUrl = assetUrl(base, project.scene);
   const [title, subtitle] = projectHeadings(project);
   el('title').textContent = title;

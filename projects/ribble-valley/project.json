@@ -1,0 +1,72 @@
+{
+  "scene": "Ribble Valley_Lovelock.sog",
+  "up": "supersplat",
+  "collision": "scene.voxel.json",
+  "collisionMesh": "scene.collision.glb",
+  "bounds": {
+    "min": [
+      6.8,
+      -0.1,
+      -7.6
+    ],
+    "max": [
+      14.85,
+      2.9,
+      2.45
+    ]
+  },
+  "walkStart": {
+    "position": [
+      10.3249,
+      1.735,
+      -1.98762
+    ],
+    "target": [
+      8.8,
+      1.6,
+      0.2
+    ],
+    "fov": 55
+  },
+  "views": {
+    "cameras": [
+      {
+        "initial": {
+          "position": [
+            17,
+            9.3,
+            9
+          ],
+          "target": [
+            10.8,
+            1.1,
+            -2.5
+          ],
+          "fov": 49
+        }
+      }
+    ]
+  },
+  "presentation": {
+    "overviewCutHeight": 2.2,
+    "maxCutHeight": 5.5,
+    "footprint": [
+      [
+        6.75,
+        -7.65
+      ],
+      [
+        14.9,
+        -7.65
+      ],
+      [
+        14.9,
+        2.5
+      ],
+      [
+        6.75,
+        2.5
+      ]
+    ]
+  }
+}
